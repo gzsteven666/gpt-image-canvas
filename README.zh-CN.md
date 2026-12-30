@@ -81,12 +81,12 @@ CODEX_RESPONSES_MODEL=gpt-5.5
 
 `VITE_TLDRAW_LICENSE_KEY` 留空时，画布会在 localhost/HTTP 上使用 tldraw 官方支持的开发模式。需要 tldraw hobby 或 commercial 授权的部署，请在执行 `pnpm build` 前设置 `VITE_TLDRAW_LICENSE_KEY`（Docker 部署时作为构建参数传入）。该值会嵌入公开的 Web bundle，修改后必须重新构建。GHCR 发布工作流会读取可选的仓库 secret `TLDRAW_LICENSE_KEY`。
 
-也可以打开右上角 `配置` 弹窗，保存一个本地 OpenAI 兼容 provider。本地 key 会存储在 `DATA_DIR` 下的 SQLite 数据库中，读取时只返回掩码，并会一直保留到你输入新 key 替换它。
+在右上角 `配置 → 生图模型` 中，除原有渠道外，还能添加 12 个独立命名的 OpenAI 兼容供应商。选择 `OpenAI 官方` 会预填官方地址和 `gpt-image-2`，不会复制其他渠道的密钥。新增渠道后保存，再在画布选择。密钥保存在 `DATA_DIR` 内的 SQLite，读取时只返回掩码。更换地址时需重新填写密钥。
 
 ## 路由说明
 
 - `/` 是凭据感知首页。没有 provider 时会提供 `Codex 登录` 和 `接入 API`。
-- `/canvas` 是画布工作区。没有 provider 时会返回 `/`。
+- `/canvas` 是画布工作区。没有生图渠道且未配置 Agent 对话时会返回 `/`。
 - `/pool` 是内置提示池，用于浏览、搜索、收藏、复制和复用精选提示词。
 - `/gallery` 始终可访问，方便在没有凭证时查看本地作品。
 
@@ -94,14 +94,13 @@ Provider 弹窗中的环境变量是只读的。修改 `.env` 后，需要重启
 
 ## 使用画布
 
-右侧面板有两个主要流程：
+右侧面板有三个标签：
 
-- `Manual`：输入提示词，选择尺寸、质量和格式后生成。选中一张图片形状时，会切换到参考图生成。
-- `Agent`：描述一个多图任务，可选中最多 3 张画布图片作为参考；确认生成的计划节点后执行。
+- `手动`：在生图渠道中选择供应商和模型。多模型对比支持 2 至 4 个组合，共用提示词、尺寸和参考图，单次合计最多 16 张。可从画布、Gallery 或历史记录复用参数，调整后再提交。
+- `Agent`：在 `配置 → Agent 大模型` 设置对话接口、密钥和模型，在面板顶部的 `Agent 生图渠道` 选择出图供应商和模型。首次沿用当前生图默认值，手动和 Agent 的选择分开保存在浏览器中。确认时以计划卡片显示的渠道为准；渠道已删除时不会自动转发。
+- `任务中心`：按状态过滤、定位图片、取消、调整并发数（1 到 4）。部分成功的任务只重试失败的图片；原渠道未知或不可用时先选择其他渠道。重试不会替换原模型。
 
-Agent 规划使用独立于图像 provider 的 OpenAI 兼容聊天配置。请在 Agent LLM 设置中保存 API Key、Base URL、模型、超时和 `supportsVision`。
-
-开启 `supportsVision` 时，选中的图片会作为多模态输入传给规划模型。关闭时，选中图片只作为后续生图的 reference handle，Agent 不应声称自己看过图片内容。当前版本不持久化 Agent 对话消息；刷新页面会清空对话，但已经落在画布上的计划节点会随普通 canvas snapshot 保存。
+Agent 的 `原词出图` 不改写提示词。`智能规划` 可使用商品三图、三版对比、只换背景模板。开启 `supportsVision` 时，规划请求可以包含选中的图片；关闭时只传参考标识给对话模型。对话可在 Agent 历史中恢复。旧计划没有绑定渠道时，确认前会显示当前 Agent 出图渠道。
 
 计划执行按 DAG 调度。互不依赖的 job 可以并发运行；引用上游生成图的 job 会等待依赖完成；`Retry failed` 会只重跑失败或被阻塞的 job，并保留已成功的上游输出。单个计划最多生成 16 张图，包含中间锚点图。
 
@@ -147,6 +146,7 @@ data             本地运行时数据，已被 Git 忽略
 | `pnpm api:dev` | 启动 API 开发流程。 |
 | `pnpm web:dev` | 启动 Vite Web 开发流程。 |
 | `pnpm typecheck` | 检查 shared、web 和 API 的 TypeScript。 |
+| `pnpm test` | 运行回归和属性测试，见[验收记录](docs/phase1-verification.md)。 |
 | `pnpm build` | 构建 shared、web 和 API 包。 |
 | `pnpm start` | 启动构建后的 API 包。 |
 | `pnpm --filter @gpt-image-canvas/api smoke:planner` | 检查 Agent plan 校验 fixture。 |
@@ -235,7 +235,7 @@ Compose 构建支持这些网络相关 build args：
 - Codex 登录失败：确认机器可以访问 `https://auth.openai.com`，保持登录弹窗打开；用户码过期后重新开始流程。
 - 自定义端点失败：确认 `OPENAI_BASE_URL` 指向 OpenAI 兼容 `/v1` 端点，并支持当前图像模型。
 - Agent 无法规划：Agent LLM 配置需要独立于图像 provider 保存。如果开启 `supportsVision` 后失败，减少选中图片数量或尺寸。
-- Agent 计划无法执行：确认普通图像 provider 已配置；Agent 规划和实际生图使用的是两套配置。
+- Agent 计划无法执行：查看计划卡片中的生图渠道是否可用。若已删除，选择新的 Agent 生图渠道并重新创建计划。
 - 端口冲突：为 API/Docker 设置 `PORT`。Web 开发端口冲突时，停止占用 `5173` 的进程，或运行 `pnpm web:dev -- --port 5174`。
 - Docker 无法拉取基础镜像：恢复 Docker Hub 访问，或将 `NODE_IMAGE` 设置为本地缓存的等价 Node `24.15.0` 镜像。
 - Docker 中出现 SQLite `SQLITE_IOERR_SHMOPEN`：保留 Compose 的 SQLite 默认值，重新构建，并确认没有本地 API 进程同时占用同一个数据库。

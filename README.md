@@ -81,12 +81,12 @@ When using Codex login, `CODEX_RESPONSES_MODEL` controls the mainline Responses 
 
 The canvas uses tldraw's supported development mode on localhost/HTTP when `VITE_TLDRAW_LICENSE_KEY` is blank. For a deployment that requires a tldraw hobby or commercial license, set `VITE_TLDRAW_LICENSE_KEY` before running `pnpm build` (or as a Docker build argument). This value is embedded in the public web bundle, so changing it requires a rebuild. The GHCR workflow reads the optional `TLDRAW_LICENSE_KEY` repository secret.
 
-You can also open the top-right `配置` dialog and save one local OpenAI-compatible provider. Local keys are stored in SQLite under `DATA_DIR`, returned only as masked values, and preserved until you enter a replacement key.
+Under Settings > Image model you can add up to 12 named OpenAI-compatible providers in addition to the built-in sources. The OpenAI official preset fills in the official endpoint and `gpt-image-2`, never a key. Save the provider, then select it on the canvas. Keys are stored in SQLite under `DATA_DIR` and only returned as masks. Enter a new key when changing the URL.
 
 ## Routes
 
 - `/` is the credential-aware homepage. It offers `Codex 登录` and `接入 API` when no provider is available.
-- `/canvas` is the working canvas. Without a provider, it redirects back to `/`.
+- `/canvas` redirects to `/` when neither an image provider nor Agent chat is configured.
 - `/pool` is the bundled Prompt Pool for browsing, searching, favoriting, copying, and reusing curated prompts.
 - `/gallery` remains available even without credentials, so local work can still be viewed.
 
@@ -94,14 +94,13 @@ Environment values are read-only in the provider dialog. If you change `.env`, r
 
 ## Using the Canvas
 
-The right-side panel has two main flows:
+The right panel has three tabs:
 
-- `Manual`: enter a prompt, choose size/quality/format, and generate. Selecting one image shape switches the flow into reference-image generation.
-- `Agent`: describe a multi-image task, optionally select up to three canvas images, review the generated plan node, then execute it.
+- Manual: choose an image provider and model. Compare two to four targets with the same prompt, settings and references, up to 16 images total. Restore settings from the canvas, Gallery or history before submitting.
+- Agent: configure the chat endpoint, key and model under Settings > Agent LLM. Choose the Agent image provider and model at the top of the Agent tab. The initial selection follows the image default. The browser remembers manual and Agent selections separately. Confirmation uses the target on the plan card, with no automatic rerouting if that source disappears.
+- Task center: filter by status, locate images, cancel work and set concurrency from one to four. Retrying a partial result only resubmits failed images. If the original provider is unknown or unavailable, choose another explicitly. The model stays the same.
 
-Agent planning uses a separate OpenAI-compatible chat configuration from the image provider. Save it in the Agent LLM settings with API key, Base URL, model, timeout, and `supportsVision`.
-
-When `supportsVision` is enabled, selected images are attached to the planning request as multimodal inputs. When disabled, selected images are passed only as reference handles for later image generation. Agent messages are not persisted in this version; plan nodes already on the canvas are saved with the normal canvas snapshot.
+Agent can use the original prompt or plan a product set, variations or a background change. With `supportsVision` enabled, planning can send selected images to the chat provider; otherwise the planner receives reference handles. Conversations can be restored from Agent history. Plans saved without a target show the current Agent image selection before confirmation.
 
 Plan execution is DAG-based. Independent jobs can run in parallel, jobs that reference generated outputs wait for their dependencies, and `Retry failed` reruns failed or blocked jobs while keeping successful upstream outputs. A single plan is capped at 16 generated images, including intermediate anchors.
 
@@ -147,6 +146,7 @@ data             Local runtime data, ignored by Git
 | `pnpm api:dev` | Start the API dev workflow. |
 | `pnpm web:dev` | Start the Vite web dev workflow. |
 | `pnpm typecheck` | Typecheck shared, web, and API packages. |
+| `pnpm test` | Run the regression and property suites. See [verification notes](docs/phase1-verification.md). |
 | `pnpm build` | Build shared, web, and API packages. |
 | `pnpm start` | Start the built API package. |
 | `pnpm --filter @gpt-image-canvas/api smoke:planner` | Check Agent plan validation fixtures. |
@@ -237,7 +237,7 @@ If a real API key was ever committed, rotate the key. Git ignore rules prevent f
 - Codex login fails: confirm the machine can reach `https://auth.openai.com`, keep the login dialog open, and restart the flow if the user code expires.
 - Custom endpoint fails: confirm `OPENAI_BASE_URL` points to an OpenAI-compatible `/v1` endpoint and supports the configured image model.
 - Agent cannot plan: save the Agent LLM config separately from the image provider config. If `supportsVision` is enabled and the request fails, try fewer or smaller selected images.
-- Agent plan cannot execute: confirm the normal image provider is configured; Agent planning and image generation use separate configs.
+- Agent plan cannot execute: check the image source on the plan card. If it was removed, select another Agent image source and create a new plan.
 - Port conflict: set `PORT` for API/Docker. For web dev, stop the process on `5173` or run `pnpm web:dev -- --port 5174`.
 - Docker cannot pull the base image: restore Docker Hub access or set `NODE_IMAGE` to an equivalent cached Node `24.15.0` image.
 - Docker Prompt Pool is empty: rebuild the image so bundled `prompt-pool-data/prompts-all.json` is copied into the container; if overriding `PROMPT_POOL_DIR`, confirm it points to a directory containing `prompts-all.json`.
