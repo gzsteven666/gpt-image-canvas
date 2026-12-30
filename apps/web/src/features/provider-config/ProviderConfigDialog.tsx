@@ -31,6 +31,7 @@ import {
   providerDrafts, providerOrder, providerPayload, savedKeyFor, updateDraft, type AgentDraft, type ProviderDraft
 } from "./providerDrafts";
 import "./providerDirectory.css";
+import { AgentModelField } from "./AgentModelField";
 import { ProviderPriorityList } from "./ProviderPriorityList";
 
 interface ProviderConfigDialogProps {
@@ -71,6 +72,7 @@ export function ProviderConfigDialog({
   const [selectedId, setSelectedId] = useState<ProviderSourceId>("local-openai");
   const [removedIds, setRemovedIds] = useState<CustomProviderId[]>([]);
   const [agentForm, setAgentForm] = useState(() => agentDraft());
+  const [agentKeyRejected, setAgentKeyRejected] = useState(false);
   const [activeTab, setActiveTab] = useState<ProviderConfigTab>(initialTab);
   const [imageMessage, setImageMessage] = useState<DialogMessage | null>(null);
   const [agentMessage, setAgentMessage] = useState<DialogMessage | null>(null);
@@ -82,6 +84,7 @@ export function ProviderConfigDialog({
   const message = isImage ? imageMessage : agentMessage;
   const setMessage = isImage ? setImageMessage : setAgentMessage;
   const agentConfig = agentForm.saved;
+  const agentAvailable = Boolean(agentConfig?.configured && !agentKeyRejected);
   const payload = isImage
     ? config && providerPayload(drafts, sourceOrder, removedIds, config.sourceOrder)
     : agentPayload(agentForm);
@@ -177,6 +180,7 @@ export function ProviderConfigDialog({
     if (!isEndpointConfig(nextConfig) || typeof nextConfig.supportsVision !== "boolean") {
       throw new Error(t("agentConfigLoadFailed"));
     }
+    setAgentKeyRejected(false);
     setAgentForm(agentDraft(nextConfig));
   }
 
@@ -334,7 +338,7 @@ export function ProviderConfigDialog({
               <Bot className="size-4" aria-hidden="true" />
               <span className="provider-config-tab__copy">
                 <strong>{t("agentLlmTitle")}</strong>
-                <span>{loading.agent ? t("agentConfigLoading") : agentConfig?.configured ? t("providerAvailable") : t("providerUnavailable")}</span>
+                <span>{loading.agent ? t("agentConfigLoading") : agentAvailable ? t("providerAvailable") : t("providerUnavailable")}</span>
               </span>
             </button>
           </nav>
@@ -524,7 +528,7 @@ export function ProviderConfigDialog({
                       <h3 id="provider-agent-title">{t("agentLlmTitle")}</h3>
                       <p>{t("agentLlmDescription")}</p>
                     </div>
-                    <ProviderAvailabilityBadge available={agentConfig?.configured ?? false} />
+                    <ProviderAvailabilityBadge available={agentAvailable} />
                   </header>
                   <fieldset className="provider-form-grid" disabled={isLoading || isSaving || !agentConfig}>
                     <label className="provider-field provider-field--span">
@@ -551,17 +555,16 @@ export function ProviderConfigDialog({
                         onChange={(event) => updateAgentForm({ apiKey: event.target.value })}
                       />
                     </label>
-                    <label className="provider-field provider-field--span">
-                      <span>{t("providerFieldModel")}</span>
-                      <input
-                        className="provider-field__control"
-                        data-testid="provider-agent-model"
-                        name="agentLlmModel"
-                        placeholder={t("agentConfigModelPlaceholder")}
-                        value={agentForm.model}
-                        onChange={(event) => updateAgentForm({ model: event.target.value })}
-                      />
-                    </label>
+                    {agentKeyRejected && !needsNewKey(agentForm) && !agentForm.apiKey.trim() && (
+                      <p role="alert" className="provider-field--span text-sm text-[var(--danger)]">{t("agentModelsUnauthorized")}</p>
+                    )}
+                    <AgentModelField
+                      key={agentConfig?.updatedAt}
+                      saved={agentKey?.hasSecret && !agentForm.apiKey.trim() ? agentConfig : undefined}
+                      value={agentForm.model}
+                      onKeyRejected={setAgentKeyRejected}
+                      onChange={(model) => updateAgentForm({ model })}
+                    />
                     <label className="provider-field">
                       <span>{t("providerTimeoutMs")}</span>
                       <input

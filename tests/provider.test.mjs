@@ -35,6 +35,7 @@ after(() => {
 });
 
 const { closeDatabase } = await import("../apps/api/dist/infrastructure/database.js");
+const { registerAgentConfigRoutes } = await import("../apps/api/dist/server/routes/agent-config.js");
 const { registerProviderConfigRoutes } = await import("../apps/api/dist/server/routes/provider-config.js");
 const { parseGeneratePayload, parseEditPayload } = await import("../apps/api/dist/server/http/validation.js");
 const { createOpenAIImageProvider, ProviderError } = await import("../apps/api/dist/infrastructure/providers/image-provider.js");
@@ -49,6 +50,7 @@ const {
 } = await import("../apps/api/dist/domain/generation/image-generation.js");
 const app = new Hono();
 registerProviderConfigRoutes(app);
+registerAgentConfigRoutes(app);
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 const otherPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const referenceImages = [{ dataUrl: `data:image/png;base64,${png}` }];
@@ -90,6 +92,52 @@ async function models() {
   assert.equal(response.status, 200);
   return response.json();
 }
+
+test("Agent model discovery uses only the saved chat channel and preserves manual deployments", async () => {
+  const saved = { baseUrl: "https://chat.invalid/v1/", apiKey: "test-agent", model: "my-deployment", timeoutMs: 5000, supportsVision: true };
+  const calls = [];
+  const list = async () => {
+    const response = await app.request("/api/agent-config/models?baseUrl=https://other.invalid");
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    return response.json();
+  };
+  const save = async (baseUrl) => {
+    const result = await app.request("/api/agent-config", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...saved, baseUrl })
+    });
+    assert.equal(result.status, 200);
+  };
+  const chat = ["gpt-5.5", "org/chat:latest", "gemini-3.1-pro", "grok-4"];
+  const other = ["gpt-image-2.6-flare", "dall-e-3", "gemini-3.1-flash-image", "xai/grok-imagine-image", "text-embedding-3",
+    "tts-1", "whisper-1", "audio", "sora-2", "rerank-v3", "veo-3.0-generate-preview", "stable-diffusion-xl",
+    "stable_diffusion_xl", "stable-diffusion3-medium", "dall_e_3", "stabilityai/stable.diffusion.3.5",
+    "text-to-video", "flux-1.1-pro", "nano-banana-pro", "gpt-4o-transcribe", saved.apiKey, "bad id", 34, null];
+  respond = (request) => {
+    calls.push([request.method, request.url, request.headers.get("Authorization"), request.redirect]);
+    return Response.json({ data: [null, ...[...other, ...chat, ...chat].map(id => ({ id }))] });
+  };
+  assert.deepEqual(await list(), { models: [], discovered: false });
+  assert.deepEqual(calls, []);
+  await save(saved.baseUrl);
+  assert.deepEqual(await list(), { models: [saved.model, ...chat], discovered: true });
+  assert.deepEqual(calls, [["GET", saved.baseUrl + "models", "Bearer " + saved.apiKey, "error"]]);
+
+  const fallback = { models: [saved.model], discovered: false };
+  for (const response of [Response.json({ data: other.map(id => ({ id })) }), Response.json({}), new Response("not JSON"),
+    new Response(saved.apiKey, { status: 403 })]) {
+    respond = () => response;
+    assert.deepEqual(await list(), fallback);
+  }
+  respond = () => new Response(saved.apiKey, { status: 401 });
+  assert.deepEqual(await list(), { ...fallback, unauthorized: true });
+  respond = () => { throw new Error(saved.apiKey); };
+  assert.deepEqual(await list(), fallback);
+  await save("https://test.openai.azure.com/openai/v1");
+  respond = () => { calls.push("unexpected catalog request"); };
+  assert.deepEqual(await list(), fallback);
+  assert.equal(calls.length, 1);
+});
 
 test("e1ce6a7: discovery retains configured models first and adds only distinct Images models", async () => {
   process.env.OPENAI_IMAGE_MODELS = "custom, gpt-image-2, custom";

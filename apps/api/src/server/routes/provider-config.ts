@@ -1,13 +1,13 @@
 import type { Hono } from "hono";
 import { isImageModel } from "../../domain/contracts.js";
 import { getProviderConfig, saveProviderConfig, getSourceConfig, isProviderSourceId } from "../../domain/providers/provider-config.js";
+import { getModelCatalog } from "../../infrastructure/providers/model-catalog.js";
 import { errorResponse, errorToMessage } from "../http/errors.js";
 import { readJson } from "../http/json.js";
 import { parseProviderConfigPayload } from "../http/validation.js";
 
 export function registerProviderConfigRoutes(app: Hono): void {
   app.get("/api/provider-config", (c) => c.json(getProviderConfig()));
-
 
   app.get("/api/provider-config/:sourceId/models", async (c) => {
     const sourceId = c.req.param("sourceId");
@@ -22,23 +22,11 @@ export function registerProviderConfigRoutes(app: Hono): void {
         if (isImageModel(model)) models.add(model);
       }
     }
-    try {
-      const base = (config.baseURL || "https://api.openai.com/v1").replace(/\/+$/, "");
-      const url = new URL(base + "/models");
-      const azure = url.hostname.endsWith(".services.ai.azure.com") || url.hostname.endsWith(".openai.azure.com");
-      // Azure lists catalog models, not the user's callable deployment names.
-      if (azure) return c.json({ models: [...models], discovered: false });
-      const headers: Record<string, string> = { Authorization: `Bearer ${config.apiKey}` };
-      const response = await fetch(url, { headers, signal: AbortSignal.timeout(8000), redirect: "error" });
-      if (!response.ok) throw new Error("Model discovery unavailable");
-      const body = await response.json() as { data?: { id?: unknown }[] };
-      for (const item of Array.isArray(body.data) ? body.data : []) {
-        if (isImageModel(item?.id) && /^(gpt-image-|dall-e-)/i.test(item.id)) models.add(item.id);
-      }
-      return c.json({ models: [...models], discovered: true });
-    } catch {
-      return c.json({ models: [...models], discovered: false });
+    const { ids: catalog } = await getModelCatalog(config.baseURL, config.apiKey);
+    for (const id of catalog ?? []) {
+      if (isImageModel(id) && /^(gpt-image-|dall-e-)/i.test(id)) models.add(id);
     }
+    return c.json({ models: [...models], discovered: catalog !== undefined });
   });
 
   app.put("/api/provider-config", async (c) => {
