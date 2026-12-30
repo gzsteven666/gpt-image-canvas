@@ -42,8 +42,9 @@ export function getUsableAgentLlmConfig(): UsableAgentLlmConfig | undefined {
 export function saveAgentLlmConfig(input: SaveAgentLlmConfigRequest): AgentLlmConfigView {
   const now = new Date().toISOString();
   const existing = getAgentLlmConfigRow();
-  const apiKey = resolveApiKeyForSave(input, existing);
   const baseUrl = input.baseUrl.trim();
+  const keepKey = (input.preserveApiKey || input.apiKey === undefined) && existing?.baseUrl.trim() === baseUrl;
+  const apiKey = trimToUndefined(input.apiKey) ?? (keepKey ? trimToUndefined(existing?.apiKey) : undefined);
   const model = requiredTrimmedString(input.model, "Agent LLM model");
   const timeoutMs = requiredPositiveInteger(input.timeoutMs, "Agent LLM timeout");
 
@@ -101,25 +102,6 @@ function toAgentLlmConfigView(row: AgentLlmConfigRow | undefined): AgentLlmConfi
   };
 }
 
-function resolveApiKeyForSave(
-  input: SaveAgentLlmConfigRequest,
-  existing: AgentLlmConfigRow | undefined
-): string | null {
-  if (typeof input.apiKey === "string") {
-    const trimmed = input.apiKey.trim();
-    if (trimmed) {
-      return trimmed;
-    }
-
-    return input.preserveApiKey === true ? (trimToUndefined(existing?.apiKey) ?? null) : null;
-  }
-
-  if (input.preserveApiKey === true) {
-    return trimToUndefined(existing?.apiKey) ?? null;
-  }
-
-  return trimToUndefined(existing?.apiKey) ?? null;
-}
 
 function requiredTrimmedString(value: string, label: string): string {
   const trimmed = value.trim();

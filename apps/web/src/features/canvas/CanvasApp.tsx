@@ -11,7 +11,6 @@ import {
   CircleStop,
   Cloud,
   Copy,
-  Download,
   ExternalLink,
   FileText,
   History,
@@ -30,12 +29,14 @@ import {
   Square,
   Trash2,
   X,
-  XCircle
+  ClipboardPaste,
+  ListChecks
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
   DefaultSnapIndicator,
+  ImageShapeUtil,
   Tldraw,
   type Editor,
   type TLAsset,
@@ -62,6 +63,14 @@ import {
   type GenerationPlaceholderShape
 } from "./GenerationPlaceholderShape";
 import {
+  appendAgentStreamDelta,
+  isAgentStreamEventForActiveRun,
+  runIdForAgentEvent,
+  type AgentChatAssetPreview,
+  type AgentChatMessage,
+  type AgentChatMessageRole
+} from "./agentStream";
+import {
   AGENT_PLAN_NODE_TYPE,
   AgentPlanNodeShapeUtil,
   hasFailedPlanJob,
@@ -70,6 +79,14 @@ import {
   summarizeGenerationPlanOutputs
 } from "../agent/AgentPlanNodeShape";
 import { AgentSkillDialog } from "../agent/AgentSkillDialog";
+import { ImageTargets, providerHost } from "./ImageTargets";
+import { createImageReferenceIndex } from "./imageReferences";
+import { TaskCenter } from "./TaskCenter";
+import { isTaskActive as isActiveGenerationRecord } from "./taskModel";
+import {
+  bindAgentTarget, freeRetryPosition, generationGrid, keepRecentTasks, needsCameraRecovery, retryProvider,
+  outputForSlot, resolveTargets, retrySlots, type ImageTarget
+} from "./generationFlow";
 import { HomePage } from "../home/HomePage";
 import { ProviderConfigDialog } from "../provider-config/ProviderConfigDialog";
 import {
@@ -77,6 +94,8 @@ import {
   GENERATION_COUNTS,
   IMAGE_SIZE_MULTIPLE,
   IMAGE_QUALITIES,
+  isProviderSourceId,
+  isImageModel,
   type ProviderConfigResponse,
   type ProviderSourceId,
   MAX_AGENT_SELECTED_REFERENCES,
@@ -115,7 +134,6 @@ import {
   type GenerationRecord,
   type GenerationReference,
   type GenerationResponse,
-  type GenerationStatus,
   type GeneratedAsset,
   type ImageQuality,
   type ImageSize,
@@ -142,6 +160,28 @@ import {
   markPromptFavoriteUsed
 } from "../prompt-favorites/promptFavoritesApi";
 
+function useImageTarget(key: string) {
+  const [target, setTarget] = useState<ImageTarget | undefined>(() => {
+    try {
+      const value: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+      if (isRecord(value) && isProviderSourceId(value.providerSourceId)) {
+        return { providerSourceId: value.providerSourceId, model: isImageModel(value.model) ? value.model : undefined };
+      }
+    } catch {
+      return undefined;
+    }
+  });
+  useEffect(() => {
+    try {
+      if (target?.providerSourceId) localStorage.setItem(key, JSON.stringify(target));
+      else localStorage.removeItem(key);
+    } catch {
+      return;
+    }
+  }, [key, target]);
+  return [target, setTarget] as const;
+}
+
 const AUTOSAVE_DEBOUNCE_MS = 1200;
 const GENERATION_POLL_INTERVAL_MS = 1500;
 const AGENT_SOCKET_PING_INTERVAL_MS = 15_000;
@@ -153,7 +193,6 @@ const AGENT_TRACE_ENTRY_LIMIT = 1000;
 const AGENT_TRACE_VISIBLE_LIMIT = 80;
 const AGENT_TRACE_MAX_STRING_LENGTH = 120_000;
 const AGENT_TRACE_DEBUG_ENABLED = import.meta.env.VITE_AGENT_TRACE_DEBUG !== "false";
-const HISTORY_COLLAPSED_LIMIT = 3;
 const MAX_REFERENCE_IMAGE_BYTES = 50 * 1024 * 1024;
 const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 1023px)";
 const PROMPT_POOL_CANVAS_HANDOFF_QUERY_PARAM = "poolPromptHandoff";
@@ -164,7 +203,7 @@ type AssetPreviewWidth = (typeof ASSET_PREVIEW_WIDTHS)[number];
 const GENERATED_ASSET_INITIAL_PREVIEW_WIDTH: AssetPreviewWidth = 1024;
 const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 const initialCanvasPreviewWidths = new Map<string, AssetPreviewWidth>();
-type CachedAssetMetadata = ImageSize & Pick<AssetMetadataResponse, "model">;
+type CachedAssetMetadata = ImageSize & Pick<AssetMetadataResponse, "model" | "generationId">;
 const assetMetadataCache = new Map<string, CachedAssetMetadata>();
 const assetMetadataRequests = new Map<string, Promise<CachedAssetMetadata | undefined>>();
 const RESOLUTION_BADGE_BASE_OFFSET = 7;
@@ -172,7 +211,23 @@ const RESOLUTION_BADGE_MIN_SCALE = 0.52;
 const RESOLUTION_BADGE_SMALL_IMAGE_SIDE = 32;
 const RESOLUTION_BADGE_FULL_SIZE_IMAGE_SIDE = 220;
 const CANVAS_DEFAULT_SNAP_MODE = true;
-const shapeUtils = [GenerationPlaceholderShapeUtil, AgentPlanNodeShapeUtil];
+class CanvasImageShapeUtil extends ImageShapeUtil {
+  override component(shape: TLImageShape) {
+    const image = super.component(shape);
+    const label = shape.meta.comparison;
+    if (typeof label !== "string") return image;
+    return (
+      <>
+        {image}
+        <div className="comparison-caption" data-testid="comparison-caption" style={{ width: shape.props.w, top: shape.props.h + 4 }}>
+          {label}
+        </div>
+      </>
+    );
+  }
+}
+
+const shapeUtils = [GenerationPlaceholderShapeUtil, AgentPlanNodeShapeUtil, CanvasImageShapeUtil];
 const tldrawOptions = {
   debouncedZoomThreshold: 80
 } satisfies Partial<TldrawOptions>;
@@ -325,6 +380,12 @@ async function uploadCanvasAsset(file: File): Promise<GeneratedAsset> {
   return body.asset;
 }
 
+const agentStarters = [
+  ["agentProductSeries", "agentProductPrompt", 3],
+  ["agentVariants", "agentVariantsPrompt", 3],
+  ["agentSceneVariation", "agentScenePrompt", 1]
+] as const;
+
 const promptStarters = [
   {
     labelKey: "promptStarterProductLabel",
@@ -407,7 +468,6 @@ const quickSizePresetIds = new Set([
 ]);
 const quickSizePresets = SIZE_PRESETS.filter((preset) => quickSizePresetIds.has(preset.id));
 const PRIMARY_GENERATION_COUNTS: readonly GenerationCount[] = [1, 2, 4];
-const EXTENDED_GENERATION_COUNTS: readonly GenerationCount[] = [8, 16];
 
 type GalleryPageModule = { default: typeof import("../gallery/GalleryPage").GalleryPage };
 let galleryPageModulePromise: Promise<GalleryPageModule> | undefined;
@@ -441,7 +501,7 @@ type PersistedSnapshot = TLEditorSnapshot | TLStoreSnapshot;
 type AppRoute = "home" | "canvas" | "pool" | "gallery";
 type SaveStatus = "loading" | "saved" | "pending" | "saving" | "error";
 type GenerationMode = "text" | "reference";
-type PanelTab = "manual" | "agent";
+type PanelTab = "manual" | "agent" | "tasks";
 type PromptPoolCanvasHandoffItem = Pick<PromptPoolItem, "aspectRatio" | "id" | "imageHeight" | "imageWidth" | "mediaType" | "prompt">;
 type PromptPoolCanvasHandoff = {
   createdAt: number;
@@ -450,7 +510,6 @@ type PromptPoolCanvasHandoff = {
 type PanelStatusTone = "progress" | "success" | "warning" | "error";
 type CodexLoginStatus = "idle" | "starting" | "pending" | "authorized" | "expired" | "denied" | "error";
 type AgentRunStatus = "idle" | "connecting" | "running";
-type AgentChatMessageRole = "user" | "assistant" | "thinking" | "system" | "error" | "question" | "plan";
 type AgentPlanAction = "execute" | "cancel" | "retry_failed";
 
 function isCopyableAgentMessageRole(role: AgentChatMessageRole): boolean {
@@ -465,27 +524,6 @@ interface PanelStatus {
   tone: PanelStatusTone;
   message: string;
   testId: "generation-progress" | "generation-message" | "generation-warning" | "validation-message" | "generation-error";
-}
-
-interface AgentChatAssetPreview {
-  id: string;
-  assetId: string;
-  jobId: string;
-  outputId?: string;
-  planId?: string;
-  shapeId?: TLShapeId;
-  url: string;
-}
-
-interface AgentChatMessage {
-  id: string;
-  role: AgentChatMessageRole;
-  content: string;
-  details?: string;
-  timestamp: string;
-  runId?: string;
-  plan?: unknown;
-  previews?: AgentChatAssetPreview[];
 }
 
 const agentChatMessageRoles = new Set<AgentChatMessageRole>(["user", "assistant", "thinking", "system", "error", "question", "plan"]);
@@ -566,9 +604,7 @@ function copyableThinkingMessageText(message: Pick<AgentChatMessage, "content" |
   return reasoningDetailsCharacterCount(message.details) > 0 ? `${message.content}\n\n${message.details}` : message.content;
 }
 
-interface GenerationSubmitInput {
-  providerSourceId?: string;
-  model?: string;
+interface GenerationSubmitInput extends ImageTarget {
   prompt: string;
   presetId: StylePresetId;
   sizePresetId: string;
@@ -579,11 +615,6 @@ interface GenerationSubmitInput {
   quality: ImageQuality;
   outputFormat: OutputFormat;
   count: GenerationCount;
-}
-
-interface GenerationReferenceInput {
-  referenceImages: ReferenceImageInput[];
-  referenceAssetIds?: string[];
 }
 
 interface GenerationPlaceholderPlacement {
@@ -618,6 +649,10 @@ interface AgentJobPlaceholderSet {
 
 interface ActiveGenerationTask {
   requestId: string;
+  submitting: boolean;
+  cancelRequested?: boolean;
+  cancelling?: boolean;
+  syncError?: string;
   controller: AbortController;
   placeholderSet: ActiveGenerationPlaceholders;
 }
@@ -697,15 +732,6 @@ function emptyAgentReferenceSelection(t: Translate): AgentReferenceSelection {
     hint: t("agentReferenceEmpty")
   };
 }
-
-const historyStatusStyles: Record<GenerationStatus, string> = {
-  pending: "history-status--pending",
-  running: "history-status--running",
-  succeeded: "history-status--succeeded",
-  partial: "history-status--partial",
-  failed: "history-status--failed",
-  cancelled: "history-status--cancelled"
-};
 
 function sizePresetLabel(preset: SizePreset, t: Translate): string {
   return t("sizePresetLabel", { presetId: preset.id, fallback: preset.label });
@@ -880,7 +906,8 @@ function isPersistedSnapshot(value: unknown): value is PersistedSnapshot {
 }
 
 function isGenerationResponse(value: unknown): value is GenerationResponse {
-  return typeof value === "object" && value !== null && "record" in value;
+  return isRecord(value) && isRecord(value.record) && typeof value.record.id === "string" &&
+    typeof value.record.status === "string" && Array.isArray(value.record.outputs);
 }
 
 function failedOutputMessages(record: GenerationRecord): string[] {
@@ -1058,20 +1085,8 @@ function firstDownloadableAsset(record: GenerationRecord): GeneratedAsset | unde
   return record.outputs.find((output) => output.status === "succeeded" && output.asset)?.asset;
 }
 
-function successfulOutputCount(record: GenerationRecord): number {
-  return record.outputs.filter((output) => output.status === "succeeded" && output.asset).length;
-}
-
 function cloudFailureCount(record: GenerationRecord): number {
   return record.outputs.filter((output) => output.asset?.cloud?.status === "failed").length;
-}
-
-function firstCloudFailureMessage(record: GenerationRecord): string | undefined {
-  return record.outputs.find((output) => output.asset?.cloud?.status === "failed")?.asset?.cloud?.lastError;
-}
-
-function generationModeToRecordMode(mode: GenerationMode): GenerationRecord["mode"] {
-  return mode === "reference" ? "edit" : "generate";
 }
 
 function referenceAssetIdsForRecord(record: GenerationRecord): string[] {
@@ -1089,30 +1104,19 @@ function referenceAssetIdsForSelection(selection: Extract<ReferenceSelection, { 
     : undefined;
 }
 
-function createTemporaryGenerationRecord(input: {
-  requestId: string;
-  submitInput: GenerationSubmitInput;
-  requestMode: GenerationMode;
-  referenceAssetIds?: string[];
-  referenceAssetId?: string;
-}): GenerationRecord {
-  const promptValue = input.submitInput.prompt.trim();
-  const referenceAssetIds = input.referenceAssetIds ?? (input.referenceAssetId ? [input.referenceAssetId] : undefined);
-
+function createTemporaryGenerationRecord(
+  id: string, input: GenerationSubmitInput, mode: GenerationMode, providerLabel?: string, referenceAssetIds?: string[]
+): GenerationRecord {
   return {
-    id: input.requestId,
-    mode: generationModeToRecordMode(input.requestMode),
-    prompt: promptValue,
-    effectivePrompt: promptValue,
-    presetId: input.submitInput.presetId,
-    size: input.submitInput.size,
-    quality: input.submitInput.quality,
-    model: input.submitInput.model,
-    outputFormat: input.submitInput.outputFormat,
-    count: input.submitInput.count,
-    status: "running",
+    ...input,
+    id,
+    providerLabel,
+    prompt: input.prompt.trim(),
+    effectivePrompt: input.prompt.trim(),
+    mode: mode === "reference" ? "edit" : "generate",
+    status: "pending",
     referenceAssetIds,
-    referenceAssetId: referenceAssetIds?.[0] ?? input.referenceAssetId,
+    referenceAssetId: referenceAssetIds?.[0],
     createdAt: new Date().toISOString(),
     outputs: []
   };
@@ -1192,10 +1196,6 @@ async function writeClipboardText(text: string): Promise<void> {
   }
 }
 
-function formatCreatedTime(value: string, formatDateTime: (value: string) => string): string {
-  return formatDateTime(value);
-}
-
 function formatCodexExpiry(value: string, formatDateTime: (value: string, options?: Intl.DateTimeFormatOptions) => string, t: Translate): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) {
@@ -1224,78 +1224,11 @@ function displaySize(size: ImageSize): { width: number; height: number } {
   };
 }
 
-function createCenteredPlacements(editor: Editor, countValue: GenerationCount, size: ImageSize): GenerationPlaceholderPlacement[] {
-  const placeholderSize = displaySize(size);
-  const columns = countValue >= 8 ? 4 : countValue === 1 ? 1 : 2;
-  const rows = Math.ceil(countValue / columns);
-  const gap = 48;
-  const cellWidth = placeholderSize.width;
-  const cellHeight = placeholderSize.height;
-  const gridWidth = columns * cellWidth + (columns - 1) * gap;
-  const gridHeight = rows * cellHeight + (rows - 1) * gap;
-  const viewport = editor.getViewportPageBounds();
-  const originX = viewport.center.x - gridWidth / 2;
-  const originY = viewport.center.y - gridHeight / 2;
-
-  return Array.from({ length: countValue }, (_, index) => {
-    const column = index % columns;
-    const row = Math.floor(index / columns);
-
-    return {
-      id: createTldrawShapeId(),
-      x: originX + column * (cellWidth + gap),
-      y: originY + row * (cellHeight + gap),
-      width: placeholderSize.width,
-      height: placeholderSize.height,
-      targetWidth: size.width,
-      targetHeight: size.height
-    };
-  });
-}
-
-function createReferenceAdjacentPlacements(
-  references: ReferenceSelectionItem[],
-  countValue: GenerationCount,
-  size: ImageSize
-): GenerationPlaceholderPlacement[] {
-  if (references.length === 0) {
-    return [];
-  }
-
-  const placeholderSize = displaySize(size);
-  const columns = countValue >= 8 ? 4 : countValue === 1 ? 1 : 2;
-  const rows = Math.ceil(countValue / columns);
-  const gap = 48;
-  const cellWidth = placeholderSize.width;
-  const cellHeight = placeholderSize.height;
-  const gridHeight = rows * cellHeight + (rows - 1) * gap;
-  const referenceRight = Math.max(...references.map((reference) => reference.canvasX + reference.canvasWidth));
-  const referenceTop = Math.min(...references.map((reference) => reference.canvasY));
-  const referenceBottom = Math.max(...references.map((reference) => reference.canvasY + reference.canvasHeight));
-  const originX = referenceRight + gap;
-  const originY = (referenceTop + referenceBottom) / 2 - gridHeight / 2;
-
-  return Array.from({ length: countValue }, (_, index) => {
-    const column = index % columns;
-    const row = Math.floor(index / columns);
-
-    return {
-      id: createTldrawShapeId(),
-      x: originX + column * (cellWidth + gap),
-      y: originY + row * (cellHeight + gap),
-      width: placeholderSize.width,
-      height: placeholderSize.height,
-      targetWidth: size.width,
-      targetHeight: size.height
-    };
-  });
-}
-
 function createGenerationPlaceholdersFromPlacements(
   editor: Editor,
   placements: GenerationPlaceholderPlacement[],
   requestId: string,
-  options: { selectPlaceholders?: boolean } = {}
+  options: { selectPlaceholders?: boolean; comparison?: string } = {}
 ): ActiveGenerationPlaceholders {
   const placeholderIds = placements.map((placement) => placement.id);
 
@@ -1303,6 +1236,7 @@ function createGenerationPlaceholdersFromPlacements(
     placements.map((placement, index) => ({
       id: placement.id,
       type: GENERATION_PLACEHOLDER_TYPE,
+      meta: options.comparison ? { comparison: options.comparison } : {},
       x: placement.x,
       y: placement.y,
       props: {
@@ -1326,18 +1260,6 @@ function createGenerationPlaceholdersFromPlacements(
     requestId,
     placements
   };
-}
-
-function createGenerationPlaceholders(
-  editor: Editor,
-  input: GenerationSubmitInput,
-  requestId: string,
-  options: { references?: ReferenceSelectionItem[]; selectPlaceholders?: boolean } = {}
-): ActiveGenerationPlaceholders {
-  const placements = options.references?.length
-    ? createReferenceAdjacentPlacements(options.references, input.count, input.size)
-    : createCenteredPlacements(editor, input.count, input.size);
-  return createGenerationPlaceholdersFromPlacements(editor, placements, requestId, options);
 }
 
 function deleteAgentPlanNodes(editor: Editor): number {
@@ -1488,21 +1410,34 @@ function replaceGenerationPlaceholders(editor: Editor, placeholderSet: ActiveGen
   const replacedPlaceholderIds: TLShapeId[] = [];
   const failedUpdates: Array<TLShapePartial<GenerationPlaceholderShape>> = [];
 
-  placeholderSet.placements.forEach((placement, index) => {
+  placeholderSet.placements.forEach((placement) => {
     const placeholderShape = editor.getShape(placement.id);
-    if (!isGenerationPlaceholderShape(placeholderShape)) {
-      return;
-    }
-
-    const output = record.outputs[index];
+    if (!isGenerationPlaceholderShape(placeholderShape) || placeholderShape.props.requestId !== record.id ||
+        placeholderShape.props.status !== "loading") return;
+    const output = outputForSlot(record.outputs, placeholderShape.props.outputIndex);
     if (output?.status === "succeeded" && output.asset) {
       const resolvedPlacement = livePlacement(editor, placement);
       assets.push(createImageAsset(output.asset));
-      imageShapes.push(createImageShape(output.asset, resolvedPlacement, record.prompt));
+      const image = createImageShape(output.asset, resolvedPlacement, record.prompt);
+      image.meta = { generationId: record.id };
+      if (placeholderShape.meta.comparison) {
+        const seconds = (Date.parse(record.completedAt ?? "") - Date.parse(record.startedAt ?? record.createdAt)) / 1000;
+        const size = `${output.asset.width} × ${output.asset.height}`;
+        const elapsed = Number.isFinite(seconds) && seconds >= 0 ? ` · ${seconds.toFixed(1)} s` : "";
+        image.meta.comparison = `${record.providerLabel ?? ""} · ${record.model ?? ""}\n${size}${elapsed}`;
+      }
+      rememberAssetMetadata(output.asset.id, {
+        width: output.asset.width, height: output.asset.height, model: record.model ?? null, generationId: record.id
+      });
+      imageShapes.push(image);
       replacedPlaceholderIds.push(placement.id);
       return;
     }
 
+    if (record.status === "cancelled") {
+      replacedPlaceholderIds.push(placement.id);
+      return;
+    }
     failedUpdates.push({
       id: placement.id,
       type: GENERATION_PLACEHOLDER_TYPE,
@@ -1540,17 +1475,9 @@ function generatedAssetsForRecord(record: GenerationRecord): GeneratedAsset[] {
 }
 
 async function preloadGenerationRecordPreviews(record: GenerationRecord, signal: AbortSignal): Promise<void> {
-  await Promise.all(generatedAssetsForRecord(record).map((asset) => preloadGeneratedAssetPreview(asset, signal)));
-}
-
-async function preloadGeneratedAssetPreview(asset: GeneratedAsset, signal: AbortSignal): Promise<void> {
-  try {
-    await preloadImageUrl(assetPreviewUrl(asset.id, GENERATED_ASSET_INITIAL_PREVIEW_WIDTH), signal);
-  } catch (error) {
-    if (signal.aborted) {
-      throw error;
-    }
-  }
+  await Promise.allSettled(generatedAssetsForRecord(record).map((asset) =>
+    preloadImageUrl(assetPreviewUrl(asset.id, GENERATED_ASSET_INITIAL_PREVIEW_WIDTH), signal)
+  ));
 }
 
 function preloadImageUrl(url: string, signal: AbortSignal): Promise<void> {
@@ -1616,7 +1543,7 @@ function waitForGenerationPollInterval(signal: AbortSignal): Promise<void> {
 function markGenerationPlaceholdersFailed(editor: Editor, placeholderSet: ActiveGenerationPlaceholders, error: string): void {
   const updates = placeholderSet.placements.flatMap((placement) => {
     const shape = editor.getShape(placement.id);
-    if (!isGenerationPlaceholderShape(shape) || shape.props.status !== "loading") {
+    if (!isGenerationPlaceholderShape(shape) || shape.props.status !== "loading" || shape.props.requestId !== placeholderSet.requestId) {
       return [];
     }
 
@@ -1640,7 +1567,8 @@ function markGenerationPlaceholdersFailed(editor: Editor, placeholderSet: Active
 function deleteLoadingGenerationPlaceholders(editor: Editor, placeholderSet: ActiveGenerationPlaceholders): void {
   const loadingPlaceholderIds = placeholderSet.placements.flatMap((placement) => {
     const shape = editor.getShape(placement.id);
-    return isGenerationPlaceholderShape(shape) && shape.props.status === "loading" ? [placement.id] : [];
+    return isGenerationPlaceholderShape(shape) && shape.props.status === "loading" &&
+      shape.props.requestId === placeholderSet.requestId ? [placement.id] : [];
   });
 
   if (loadingPlaceholderIds.length > 0) {
@@ -1659,48 +1587,22 @@ function firstLiveGenerationPlaceholder(editor: Editor, placeholderSet: ActiveGe
   return placeholderSet.placements.find((placement) => isGenerationPlaceholderShape(editor.getShape(placement.id)))?.id;
 }
 
-function isActiveGenerationRecord(record: GenerationRecord): boolean {
-  return record.status === "pending" || record.status === "running";
+function indexPlaceholders(editor: Editor, status?: "loading" | "failed") {
+  const groups = new Map<string, ActiveGenerationPlaceholders>();
+  for (const shape of editor.getCurrentPageShapes()) {
+    if (!isGenerationPlaceholderShape(shape) || (status && shape.props.status !== status)) continue;
+    const { requestId, w, h, targetWidth, targetHeight } = shape.props;
+    const group = groups.get(requestId) ?? { requestId, placements: [] as GenerationPlaceholderPlacement[] };
+    group.placements.push({ id: shape.id, x: shape.x, y: shape.y, width: w, height: h, targetWidth, targetHeight });
+    groups.set(requestId, group);
+  }
+  return groups;
 }
 
-function isTerminalGenerationRecord(record: GenerationRecord): boolean {
-  return record.status === "succeeded" || record.status === "partial" || record.status === "failed" || record.status === "cancelled";
-}
-
-function placeholderSetForGenerationRecord(editor: Editor, record: GenerationRecord): ActiveGenerationPlaceholders | undefined {
-  const placements = editor
-    .getCurrentPageShapes()
-    .flatMap((shape) => {
-      if (!isGenerationPlaceholderShape(shape) || shape.props.requestId !== record.id) {
-        return [];
-      }
-
-      return [
-        {
-          id: shape.id,
-          x: shape.x,
-          y: shape.y,
-          width: shape.props.w,
-          height: shape.props.h,
-          targetWidth: shape.props.targetWidth,
-          targetHeight: shape.props.targetHeight
-        } satisfies GenerationPlaceholderPlacement
-      ];
-    })
-    .sort((left, right) => {
-      const leftShape = editor.getShape(left.id);
-      const rightShape = editor.getShape(right.id);
-      const leftIndex = isGenerationPlaceholderShape(leftShape) ? leftShape.props.outputIndex : 0;
-      const rightIndex = isGenerationPlaceholderShape(rightShape) ? rightShape.props.outputIndex : 0;
-      return leftIndex - rightIndex;
-    });
-
-  return placements.length > 0
-    ? {
-        requestId: record.id,
-        placements
-      }
-    : undefined;
+class GenerationHttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
 }
 
 function resolveReferenceSelection(editor: Editor, t: Translate): ReferenceSelection {
@@ -1969,23 +1871,6 @@ function getLocalAssetId(asset: TLAsset | undefined, sourceUrl?: string): string
   return undefined;
 }
 
-function getCanvasImageAssetIds(editor: Editor): Set<string> {
-  const assetIds = new Set<string>();
-  for (const record of editor.store.allRecords()) {
-    if (!isRecord(record) || record.typeName !== "shape" || record.type !== "image") {
-      continue;
-    }
-
-    const imageShape = record as TLImageShape;
-    const asset = imageShape.props.assetId ? editor.getAsset(imageShape.props.assetId) : undefined;
-    const localAssetId = getLocalAssetId(asset, getImageSourceUrl(imageShape, asset));
-    if (localAssetId) {
-      assetIds.add(localAssetId);
-    }
-  }
-
-  return assetIds;
-}
 
 function resolveCanvasAssetUrl(asset: TLAsset, context: TLAssetContext): string | null {
   if (asset.type !== "image") {
@@ -2025,6 +1910,8 @@ interface CanvasResolutionBadgeTarget {
 
 interface CanvasImageOpenTarget {
   url: string;
+  localAssetId?: string;
+  generationId?: string;
   screenX: number;
   screenY: number;
 }
@@ -2095,37 +1982,40 @@ function CanvasSnapIndicator({ className, ...props }: TLSnapIndicatorProps) {
   return <DefaultSnapIndicator {...props} className={snapIndicatorClassName} />;
 }
 
-function CanvasImageOpenOverlay() {
+function CanvasImageOpenOverlay({ onReuse }: { onReuse: (id: string) => void }) {
   const editor = useEditor();
   const { t } = useI18n();
   const target = useValue("selected canvas image open target", () => getSelectedImageOpenTarget(editor), [editor]);
+  const [lookup, setLookup] = useState<{ id: string; generation?: string }>();
+  const id = target?.localAssetId;
+  useEffect(() => {
+    if (!id || target?.generationId) return;
+    let cancelled = false;
+    void fetchAssetMetadata(id).then((result) => {
+      if (!cancelled) setLookup({ id, generation: result?.generationId });
+    });
+    return () => { cancelled = true; };
+  }, [id, target?.generationId]);
 
-  if (!target) {
-    return null;
-  }
-
+  if (!target) return null;
+  const generation = target.generationId ?? (id && lookup?.id === id ? lookup.generation : undefined);
   return (
-    <button
-      aria-label={t("canvasOpenOriginalImage")}
-      className="canvas-image-open-button"
-      data-testid="canvas-image-open-button"
-      style={{
-        transform: `translate3d(${Math.round(target.screenX)}px, ${Math.round(target.screenY)}px, 0)`
-      }}
-      title={t("canvasOpenOriginalImage")}
-      type="button"
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        window.open(target.url, "_blank", "noopener,noreferrer");
-      }}
-      onPointerDown={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-      }}
-    >
-      <ExternalLink className="size-4" aria-hidden="true" />
-    </button>
+    <div className="canvas-image-tools"
+      style={{ transform: `translate3d(${Math.round(target.screenX)}px, ${Math.round(target.screenY)}px, 0)` }}
+      onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); }}
+      onClick={(event) => event.stopPropagation()}>
+      <button type="button" className="canvas-image-open-button" data-testid="canvas-image-open-button"
+        aria-label={t("canvasOpenOriginalImage")} title={t("canvasOpenOriginalImage")}
+        onClick={() => window.open(target.url, "_blank", "noopener,noreferrer")}>
+        <ExternalLink className="size-4" aria-hidden="true" />
+      </button>
+      {generation && (
+        <button type="button" className="canvas-image-open-button" data-testid="canvas-reuse"
+          aria-label={t("taskReuse")} title={t("taskReuse")} onClick={() => onReuse(generation)}>
+          <ClipboardPaste className="size-4" aria-hidden="true" />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -2232,8 +2122,10 @@ function getSelectedImageOpenTarget(editor: Editor): CanvasImageOpenTarget | und
 
   return {
     url,
-    screenX: topRight.x - containerRect.left + 8,
-    screenY: topRight.y - containerRect.top - 8
+    localAssetId,
+    generationId: typeof imageShape.meta.generationId === "string" ? imageShape.meta.generationId : undefined,
+    screenX: Math.max(4, Math.min(containerRect.width - 40, topRight.x - containerRect.left + 8)),
+    screenY: Math.max(4, Math.min(containerRect.height - 78, topRight.y - containerRect.top - 8))
   };
 }
 
@@ -2321,6 +2213,7 @@ async function fetchAssetMetadata(assetId: string): Promise<CachedAssetMetadata 
       const size = {
         width: body.width,
         height: body.height,
+        generationId: body.generationId,
         model: body.model ?? null
       };
 
@@ -2446,26 +2339,6 @@ async function readReferenceImage(selection: ReferenceSelectionItem, signal: Abo
     dataUrl: await blobToDataUrl(blob, t),
     fileName: fileNameWithImageExtension(selection.name, blob.type),
     mimeType: blob.type
-  };
-}
-
-async function readStoredReferenceImage(assetId: string, signal: AbortSignal, t: Translate): Promise<ReferenceImageInput> {
-  const response = await fetch(`/api/assets/${encodeURIComponent(assetId)}`, { signal });
-  if (!response.ok) {
-    throw new Error(t("readStoredReferenceFailed"));
-  }
-
-  const blob = await response.blob();
-  if (!isSupportedReferenceImageType(blob.type)) {
-    throw new Error(t("referenceHistoryInvalidType"));
-  }
-  if (blob.size > MAX_REFERENCE_IMAGE_BYTES) {
-    throw new Error(t("referenceHistoryFileTooLarge"));
-  }
-
-  return {
-    dataUrl: await blobToDataUrl(blob, t),
-    fileName: fileNameWithImageExtension(assetId, blob.type)
   };
 }
 
@@ -2887,10 +2760,12 @@ function AgentPlanJobDetails({ plan, t }: { plan: GenerationPlan; t: Translate }
 }
 
 function AgentPlanCard({
+  sources,
+  target,
   isAgentConfigured,
   isAgentRunning,
   onAction,
-  plan,
+  plan: savedPlan,
   readOnly = false,
   t
 }: {
@@ -2898,10 +2773,12 @@ function AgentPlanCard({
   isAgentRunning: boolean;
   onAction: (plan: GenerationPlan, action: AgentPlanAction) => void;
   plan: unknown;
+  target?: ImageTarget;
+  sources?: ProviderConfigResponse["sources"];
   readOnly?: boolean;
   t: Translate;
 }) {
-  if (!isGenerationPlan(plan)) {
+  if (!isGenerationPlan(savedPlan)) {
     return (
       <div className="agent-plan-card agent-plan-card--invalid" data-state="invalid" data-testid="agent-plan-card" role="status">
         <strong>{t("agentPlanUnreadableTitle")}</strong>
@@ -2910,11 +2787,15 @@ function AgentPlanCard({
     );
   }
 
+  const showConfirmationHint = savedPlan.status === "awaiting_confirmation" || savedPlan.status === "confirmed";
+  const showRetry = hasFailedPlanJob(savedPlan);
+  const plan = showConfirmationHint || showRetry ? bindAgentTarget(savedPlan, target) : savedPlan;
   const summary = summarizeGenerationPlanOutputs(plan);
-  const canExecute = (plan.status === "awaiting_confirmation" || plan.status === "confirmed") && isAgentConfigured && !isAgentRunning;
-  const showConfirmationHint = plan.status === "awaiting_confirmation" || plan.status === "confirmed";
-  const showRetry = hasFailedPlanJob(plan);
-  const canRetry = showRetry && isAgentConfigured && !isAgentRunning;
+  const sourceId = plan.defaults.providerSourceId;
+  const source = sources?.find((item) => item.id === sourceId);
+  const unavailable = !readOnly && !source?.available;
+  const canExecute = showConfirmationHint && isAgentConfigured && !isAgentRunning && !unavailable;
+  const canRetry = showRetry && isAgentConfigured && !isAgentRunning && !unavailable;
   const showCancel = plan.status === "running";
   const canCancel = showCancel && isAgentRunning;
 
@@ -2934,6 +2815,11 @@ function AgentPlanCard({
           supportOutputs: summary.supportImageCount
         })}
       </span>
+      {sources && (sourceId || showConfirmationHint || showRetry) && (
+        <span className="agent-plan-card__summary" data-testid="agent-plan-target">
+          {unavailable ? t("compareUnavailable") : source?.label} · {plan.defaults.model || source?.details.model || t("compareDefault")}
+        </span>
+      )}
       {showConfirmationHint ? <span className="agent-plan-card__hint">{t("agentPlanConfirmationHint")}</span> : null}
       <AgentPlanReviewNodes plan={plan} t={t} />
       <AgentPlanJobDetails plan={plan} t={t} />
@@ -3553,7 +3439,7 @@ function providerStatusDetails(authStatus: AuthStatusResponse | null, isAuthLoad
   title: string;
 } {
   if (authStatus?.provider === "openai") {
-    if (authStatus.activeSource?.id === "local-openai") {
+    if (authStatus.activeSource?.kind === "local") {
       return {
         copy: t("providerStatusLocalCopy"),
         provider: "openai",
@@ -4008,46 +3894,54 @@ export function App() {
   const [height, setHeight] = useState(DEFAULT_SIZE.height);
   const [count, setCount] = useState<GenerationCount>(1);
   const [quality, setQuality] = useState<ImageQuality>(DEFAULT_IMAGE_QUALITY);
-  const [imageModel, setImageModel] = useState("");
   const [canvasProviders, setCanvasProviders] = useState<ProviderConfigResponse | null>(null);
   const [providerSwitchPending, setProviderSwitchPending] = useState(false);
-  const [providerModels, setProviderModels] = useState<string[]>([]);
-  const selectedImageSource = canvasProviders?.activeSource?.id;
-  const selectedSourceModel = canvasProviders?.sources.find((item) => item.id === selectedImageSource)?.details.model;
-  useEffect(() => {
-    const controller = new AbortController();
-    setImageModel("");
-    setProviderModels(selectedSourceModel ? [selectedSourceModel] : []);
-    if (selectedImageSource) {
-      void fetch(`/api/provider-config/${selectedImageSource}/models`, { signal: controller.signal })
-        .then(async (response) => {
-          if (response.ok) {
-            const data = await response.json() as { models: string[] };
-            if (!controller.signal.aborted) setProviderModels(data.models);
-          }
-        }).catch(() => {});
-    }
-    return () => controller.abort();
-  }, [selectedImageSource, selectedSourceModel]);
+  const [manualTarget, setManualTarget] = useImageTarget("gpt-image-canvas:manual-image-target");
+  const [extraTargets, setExtraTargets] = useState<ImageTarget[]>([]);
+  const [agentTarget, setAgentTarget] = useImageTarget("gpt-image-canvas:agent-image-target");
+  const activeSource = canvasProviders?.activeSource?.id;
+  const sources = canvasProviders?.sources ?? [];
+  const primary = manualTarget ?? { providerSourceId: activeSource };
+  const selectedTargets = resolveTargets([primary, ...extraTargets], sources, count);
+  const agentImage = agentTarget ?? { providerSourceId: activeSource };
+  const agentSource = sources.find((source) => source.id === agentImage.providerSourceId);
+  const agentImageModel = agentImage.model || agentSource?.details.model;
 
-  async function switchCanvasProvider(sourceId: ProviderSourceId) {
-    if (!canvasProviders || providerSwitchPending) return;
+  useEffect(() => {
+    if (!agentTarget && activeSource) setAgentTarget({ providerSourceId: activeSource, model: agentImageModel });
+
+  }, [agentTarget, activeSource, agentImageModel]);
+
+  async function chooseImageTarget(target: ImageTarget) {
+    if (panelTab === "agent") {
+      setAgentTarget(target);
+      return;
+    }
+    const id = target.providerSourceId;
+    if (!canvasProviders || !id || providerSwitchPending) return;
+    if (id === activeSource || extraTargets.length) {
+      setManualTarget(target);
+      return;
+    }
     setProviderSwitchPending(true);
     try {
       const response = await fetch("/api/provider-config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sourceOrder: [sourceId, ...canvasProviders.sourceOrder.filter((id) => id !== sourceId)] })
+        body: JSON.stringify({ sourceOrder: [id, ...canvasProviders.sourceOrder.filter((other) => other !== id)] })
       });
-      if (!response.ok) throw new Error("Provider switch failed");
-      setCanvasProviders(await response.json() as ProviderConfigResponse);
-      await loadAuthStatus();
+      if (!response.ok) throw new Error(await readErrorMessage(response, locale, t));
+      const saved = await response.json() as ProviderConfigResponse;
+      setCanvasProviders(saved);
+      setManualTarget(target);
+      await loadAuthStatus(undefined, saved);
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : String(error));
     } finally {
       setProviderSwitchPending(false);
     }
   }
+
   const [outputFormat, setOutputFormat] = useState<OutputFormat>("png");
   const [activeGenerationCount, setActiveGenerationCount] = useState(0);
   const [isProjectLoaded, setIsProjectLoaded] = useState(false);
@@ -4066,7 +3960,7 @@ export function App() {
   const [copiedPromptFavoriteId, setCopiedPromptFavoriteId] = useState<string | null>(null);
   const generationHistoryRef = useRef<GenerationRecord[]>([]);
   generationHistoryRef.current = generationHistory;
-  const [isHistoryExpanded, setIsHistoryExpanded] = useState(false);
+  const [configTab, setConfigTab] = useState<"image" | "agent">("image");
   const [isMobileDrawer, setIsMobileDrawer] = useState(false);
   const [isAiPanelOpen, setIsAiPanelOpen] = useState(false);
   const [isStorageDialogOpen, setIsStorageDialogOpen] = useState(false);
@@ -4086,8 +3980,12 @@ export function App() {
   const [storageMessage, setStorageMessage] = useState("");
   const [isStorageSaving, setIsStorageSaving] = useState(false);
   const [isStorageTesting, setIsStorageTesting] = useState(false);
-  const [referenceSelection, setReferenceSelection] = useState<ReferenceSelection>(() => missingReferenceSelection(t));
-  const [agentCount, setAgentCount] = useState<GenerationCount>(1);
+  const [selectedReferences, setReferenceSelection] = useState<ReferenceSelection>(() => missingReferenceSelection(t));
+  const [restoredReferences, setRestoredReferences] = useState<ReferenceSelection>();
+  const referenceSelection = restoredReferences ?? selectedReferences;
+  const reuseVersion = useRef(0);
+  const restoredSelection = useRef<string | undefined>(undefined);
+  const [agentCount, setAgentCount] = useState(1);
   const [preserveAgentPrompt, setPreserveAgentPrompt] = useState(true);
   const [agentSizePresetId, setAgentSizePresetId] = [sizePresetId, setSizePresetId] as const;
   const [agentWidth, setAgentWidth] = [width, setWidth] as const;
@@ -4141,8 +4039,7 @@ export function App() {
   const agentTranscriptRef = useRef<HTMLElement | null>(null);
   const agentOutputPlacementCountsRef = useRef<Map<string, number>>(new Map());
   const agentJobPlaceholdersRef = useRef<Map<string, AgentJobPlaceholderSet>>(new Map());
-  const pendingAgentSelectedReferencesRef = useRef<Map<string, AgentSelectedCanvasReference[]>>(new Map());
-  const agentPlanSelectedReferencesRef = useRef<Map<string, AgentSelectedCanvasReference[]>>(new Map());
+
   const agentPlaceholderRequestRef = useRef(0);
   const agentCopyResetTimerRef = useRef<number | undefined>();
   const agentTraceCopyResetTimerRef = useRef<number | undefined>();
@@ -4151,8 +4048,11 @@ export function App() {
   const saveTimerRef = useRef<number | undefined>();
   const codexPollTimerRef = useRef<number | undefined>();
   const favoriteCopyTimerRef = useRef<number | undefined>();
-  const canvasGalleryAssetIdsRef = useRef<Set<string>>(new Set());
-  const saveRequestRef = useRef(0);
+  const galleryReferences = useRef<ReturnType<typeof createImageReferenceIndex>>();
+  const projectVersion = useRef<string>();
+  const saveQueue = useRef<Promise<void> | undefined>();
+  const pendingSave = useRef<Editor>();
+  const pendingGalleryDeletions = useRef(new Set<string>());
   const isGenerating = activeGenerationCount > 0;
   const hasGenerationProvider = authStatus?.provider === "openai" || authStatus?.provider === "codex";
   const isAgentRunning = agentRunStatus === "connecting" || agentRunStatus === "running";
@@ -4162,8 +4062,9 @@ export function App() {
   const isAgentConfigured = Boolean(agentConfig?.configured);
   const supportsAgentThinkingControls = isDeepSeekAgentConfigView(agentConfig);
   const agentDefaultsValidationMessage = sizeValidationMessage(agentWidth, agentHeight, t, locale);
+  const chatHost = providerHost(agentConfig?.baseUrl);
   const canSendAgentMessage = Boolean(
-    trimmedAgentInput && isAgentConfigured && !isAgentConfigLoading && !isAgentRunning && !agentDefaultsValidationMessage
+    trimmedAgentInput && isAgentConfigured && canvasProviders && !isAgentConfigLoading && !isAgentRunning && !agentDefaultsValidationMessage
   );
   const agentPlannerOptions = useMemo<AgentPlannerOptions>(
     () => ({
@@ -4181,12 +4082,13 @@ export function App() {
         height: agentHeight
       },
       quality: agentQuality,
-      model: imageModel || undefined,
+      model: agentImageModel,
+      providerSourceId: agentImage.providerSourceId,
       outputFormat: agentOutputFormat,
       count: agentCount,
       preservePrompt: preserveAgentPrompt
     }),
-    [agentHeight, agentOutputFormat, agentQuality, agentWidth, agentCount, preserveAgentPrompt, imageModel]
+    [agentHeight, agentOutputFormat, agentQuality, agentWidth, agentCount, preserveAgentPrompt, agentImageModel, agentImage.providerSourceId]
   );
   const agentSizeSummary = `${agentWidth} x ${agentHeight}`;
   const agentCompactSizeSummary = `${agentWidth}x${agentHeight}`;
@@ -4214,9 +4116,12 @@ export function App() {
   const isReferenceMode = generationMode === "reference";
   const isReferenceReady = isReferenceMode && referenceSelection.status === "ready";
   const referenceValidationMessage = isReferenceMode && !isReferenceReady ? referenceSelection.hint : "";
-  const validationMessage = promptValidationMessage || dimensionValidationMessage || referenceValidationMessage;
+  const targetWarning = canvasProviders && selectedTargets.error ? t(selectedTargets.error) : "";
+  const validationMessage = promptValidationMessage || dimensionValidationMessage || referenceValidationMessage || targetWarning;
   const shouldShowValidation = Boolean(validationMessage);
-  const canGenerate = !validationMessage && !providerSwitchPending && Boolean(selectedImageSource);
+  const canGenerate = !validationMessage && !providerSwitchPending && !!selectedTargets.jobs;
+  const reuseFromCanvas = useRef(reuseById);
+  reuseFromCanvas.current = reuseById;
   const tldrawComponents = useMemo(
     () =>
       ({
@@ -4224,7 +4129,7 @@ export function App() {
           <>
             <CanvasThemeSync onChange={setIsCanvasDarkMode} />
             <CanvasResolutionBadgeOverlay />
-            <CanvasImageOpenOverlay />
+            <CanvasImageOpenOverlay onReuse={(id) => void reuseFromCanvas.current(id)} />
           </>
         ),
         SnapIndicator: CanvasSnapIndicator,
@@ -4271,13 +4176,7 @@ export function App() {
     [t]
   );
 
-  const visibleHistory = useMemo(
-    () => (isHistoryExpanded ? generationHistory : generationHistory.slice(0, HISTORY_COLLAPSED_LIMIT)),
-    [generationHistory, isHistoryExpanded]
-  );
-  const hiddenHistoryCount = Math.max(0, generationHistory.length - HISTORY_COLLAPSED_LIMIT);
-  const hasAdditionalHistory = hiddenHistoryCount > 0;
-  const isExtendedCountSelected = EXTENDED_GENERATION_COUNTS.includes(count);
+  const isExtendedCountSelected = !PRIMARY_GENERATION_COUNTS.includes(count);
   const deferredFavoritePanelQuery = useDeferredValue(favoritePanelQuery);
   const promptFavoriteGroupCounts = useMemo(
     () => countPromptFavoritesByGroup(promptFavoriteItems),
@@ -4313,7 +4212,7 @@ export function App() {
       }
     }
   }, [locale, t]);
-  const loadAuthStatus = useCallback(async (signal?: AbortSignal): Promise<AuthStatusResponse | null> => {
+  const loadAuthStatus = useCallback(async (signal?: AbortSignal, saved?: ProviderConfigResponse): Promise<AuthStatusResponse | null> => {
     setIsAuthLoading(true);
     setAuthError("");
 
@@ -4325,8 +4224,10 @@ export function App() {
 
       const status = (await response.json()) as AuthStatusResponse;
       setAuthStatus(status);
-      const configResponse = await fetch("/api/provider-config", { signal });
-      if (configResponse.ok) setCanvasProviders(await configResponse.json() as ProviderConfigResponse);
+      if (!saved) {
+        const configResponse = await fetch("/api/provider-config", { signal });
+        if (configResponse.ok) setCanvasProviders(await configResponse.json() as ProviderConfigResponse);
+      }
       return status;
     } catch (error) {
       if (signal?.aborted) {
@@ -4342,36 +4243,52 @@ export function App() {
     }
   }, [locale, t]);
 
-  const saveProjectSnapshot = useCallback(async (editor: Editor): Promise<void> => {
-    const requestId = saveRequestRef.current + 1;
-    saveRequestRef.current = requestId;
-    setSaveStatus("saving");
-    setSaveError("");
+  const saveProjectSnapshot = useCallback((editor: Editor): Promise<void> => {
+    window.clearTimeout(saveTimerRef.current);
+    if (!projectVersion.current) return Promise.resolve();
+    pendingSave.current = editor;
+    if (saveQueue.current) return saveQueue.current;
 
-    try {
-      const response = await fetch("/api/project", {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          snapshot: filterLoadingPlaceholdersFromSnapshot(editor.getSnapshot())
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(`Project save failed with ${response.status}`);
-      }
-
-      if (saveRequestRef.current === requestId) {
+    saveQueue.current = Promise.resolve().then(async () => {
+      setSaveStatus("saving");
+      setSaveError("");
+      try {
+        while (pendingSave.current && projectVersion.current) {
+          const current = pendingSave.current;
+          pendingSave.current = undefined;
+          const removed = [...pendingGalleryDeletions.current];
+          const response = await fetch("/api/project", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Prefer: "return=minimal", "X-Project-Version": projectVersion.current },
+            body: JSON.stringify({ snapshot: filterLoadingPlaceholdersFromSnapshot(current.getSnapshot()) })
+          });
+          if (response.status === 412) {
+            projectVersion.current = undefined;
+            pendingSave.current = undefined;
+            setSaveStatus("error");
+            setSaveError(t("autosaveConflict"));
+            return;
+          }
+          if (!response.ok) throw new Error();
+          projectVersion.current = response.headers.get("X-Project-Version") || projectVersion.current;
+          const unused = removed.filter((id) => galleryReferences.current?.has(id) === false);
+          if (unused.length) await deleteGalleryRecordsForCanvasAssetIds(unused);
+          removed.forEach((id) => pendingGalleryDeletions.current.delete(id));
+        }
         setSaveStatus("saved");
-      }
-    } catch {
-      if (saveRequestRef.current === requestId) {
+      } catch {
         setSaveStatus("error");
         setSaveError(t("autosaveFailed"));
+        if (pendingSave.current) {
+          saveTimerRef.current = window.setTimeout(() => {
+            if (pendingSave.current) void saveProjectSnapshot(pendingSave.current);
+          }, AUTOSAVE_DEBOUNCE_MS);
+        }
+      } finally {
+        saveQueue.current = undefined;
       }
-    }
+    });
+    return saveQueue.current;
   }, [t]);
 
   const panelStatus = useMemo<PanelStatus | null>(() => {
@@ -4493,6 +4410,8 @@ export function App() {
         }
 
         const project = (await response.json()) as ProjectState;
+        if (controller.signal.aborted) return;
+        projectVersion.current = project.updatedAt;
         const snapshot = filterLoadingPlaceholdersFromSnapshot(project.snapshot);
         if (isPersistedSnapshot(snapshot)) {
           setProjectSnapshot(snapshot);
@@ -4596,16 +4515,19 @@ export function App() {
       return;
     }
 
-    if (route === "home" && hasGenerationProvider && shouldAutoOpenCanvasRef.current) {
+    if (!hasGenerationProvider && isAgentConfigLoading) return;
+    const canOpen = hasGenerationProvider || isAgentConfigured;
+    if (!hasGenerationProvider && isAgentConfigured) setPanelTab("agent");
+    if (route === "home" && canOpen && shouldAutoOpenCanvasRef.current) {
       shouldAutoOpenCanvasRef.current = false;
       navigateToRoute("canvas", { replace: true });
       return;
     }
 
-    if (route === "canvas" && !hasGenerationProvider) {
+    if (route === "canvas" && !canOpen) {
       navigateToRoute("home", { replace: true });
     }
-  }, [authStatus, hasGenerationProvider, isAuthLoading, navigateToRoute, route]);
+  }, [authStatus, hasGenerationProvider, isAgentConfigLoading, isAgentConfigured, isAuthLoading, navigateToRoute, route]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -4677,6 +4599,7 @@ export function App() {
   }
 
   function closeProviderConfigDialog(): void {
+    setConfigTab("image");
     setIsProviderConfigDialogOpen(false);
   }
 
@@ -4955,6 +4878,11 @@ export function App() {
 
   useEffect(() => {
     generationModeRef.current = generationMode;
+    if (generationMode === "text") {
+      restoredSelection.current = undefined;
+      reuseVersion.current++;
+      setRestoredReferences(undefined);
+    }
 
     const editor = editorRef.current;
     const nextAgentSelection = editor ? resolveAgentReferenceSelection(editor, t) : emptyAgentReferenceSelection(t);
@@ -4982,6 +4910,12 @@ export function App() {
     }
 
     let referenceSelectionFrame: number | undefined;
+    const cameraRecoveryFrame = window.requestAnimationFrame(() => {
+      if (needsCameraRecovery(editor.getCurrentPageBounds(), editor.getViewportPageBounds())) {
+        editor.zoomToFit({ animation: { duration: 0 } });
+        void saveProjectSnapshot(editor);
+      }
+    });
     const commitReferenceSelection = (): void => {
       const nextAgentSelection = resolveAgentReferenceSelection(editor, t);
       setAgentReferenceSelection((currentSelection) =>
@@ -4993,6 +4927,16 @@ export function App() {
       }
 
       const nextSelection = resolveReferenceSelection(editor, t);
+      if (restoredSelection.current !== undefined) {
+        const ids = editor.getSelectedShapeIds().join(",");
+        if (ids !== restoredSelection.current && nextSelection.status === "ready") {
+          restoredSelection.current = undefined;
+          reuseVersion.current++;
+          setRestoredReferences(undefined);
+        } else {
+          restoredSelection.current = ids;
+        }
+      }
       setReferenceSelection((currentSelection) =>
         areReferenceSelectionsEqual(currentSelection, nextSelection) ? currentSelection : nextSelection
       );
@@ -5007,23 +4951,14 @@ export function App() {
         commitReferenceSelection();
       });
     };
-    const syncDeletedCanvasImagesToGallery = (): void => {
-      const previousAssetIds = canvasGalleryAssetIdsRef.current;
-      const currentAssetIds = getCanvasImageAssetIds(editor);
-      canvasGalleryAssetIdsRef.current = currentAssetIds;
-
-      const removedAssetIds = [...previousAssetIds].filter((assetId) => !currentAssetIds.has(assetId));
-      if (removedAssetIds.length > 0) {
-        void deleteGalleryRecordsForCanvasAssetIds(removedAssetIds, [...currentAssetIds]);
-      }
-    };
-    const handleEditorChange = (): void => {
-      updateReferenceSelection();
-      syncDeletedCanvasImagesToGallery();
-    };
-
+    const references = createImageReferenceIndex(editor, (shape) => {
+      const asset = shape.props.assetId ? editor.getAsset(shape.props.assetId) : undefined;
+      return getLocalAssetId(asset, getImageSourceUrl(shape, asset));
+    });
+    galleryReferences.current = references;
     const removeListener = editor.store.listen(
       () => {
+        if (!projectVersion.current) return;
         window.clearTimeout(saveTimerRef.current);
         setSaveStatus((status) => (status === "pending" ? status : "pending"));
         setSaveError((error) => (error ? "" : error));
@@ -5036,25 +4971,23 @@ export function App() {
         scope: "document"
       }
     );
-    const removeReferenceStoreListener = editor.store.listen(updateReferenceSelection, {
-      source: "all",
-      scope: "all"
+    const removeReferenceStoreListener = editor.store.listen(({ changes }) => {
+      updateReferenceSelection();
+      for (const id of references.apply(changes)) pendingGalleryDeletions.current.add(id);
     });
-    editor.on("change", handleEditorChange);
     deleteAgentPlanNodes(editor);
-    canvasGalleryAssetIdsRef.current = getCanvasImageAssetIds(editor);
     commitReferenceSelection();
     recoverActiveGenerationPolling(editor);
 
     return () => {
       window.clearTimeout(saveTimerRef.current);
+      window.cancelAnimationFrame(cameraRecoveryFrame);
       if (referenceSelectionFrame !== undefined) {
         window.cancelAnimationFrame(referenceSelectionFrame);
       }
       if (editorRef.current === editor) {
         editorRef.current = null;
       }
-      editor.off("change", handleEditorChange);
       removeReferenceStoreListener();
       removeListener();
     };
@@ -5125,40 +5058,32 @@ export function App() {
     setGenerationHistory((history) => {
       const existingIndex = history.findIndex((item) => item.id === record.id);
       if (existingIndex >= 0 && !options.promote) {
-        return history.map((item) => (item.id === record.id ? record : item));
+        const previous = history[existingIndex];
+        if (isActiveGenerationRecord(record) && previous.status === record.status && previous.retryAt === record.retryAt &&
+            previous.startedAt === record.startedAt && previous.model === record.model && previous.providerLabel === record.providerLabel &&
+            previous.outputs.length === record.outputs.length) {
+          return history;
+        }
+        return keepRecentTasks(history.map((item) => (item.id === record.id ? record : item)));
       }
 
-      return [record, ...history.filter((item) => item.id !== record.id)].slice(0, 20);
+      return keepRecentTasks([record, ...history.filter((item) => item.id !== record.id)]);
     });
   }
 
-  async function fetchGenerationRecord(recordId: string, signal: AbortSignal): Promise<GenerationRecord> {
-    const response = await fetch(`/api/generations/${encodeURIComponent(recordId)}`, {
-      signal
-    });
-
-    if (!response.ok) {
-      throw new Error(await readErrorMessage(response, locale, t));
-    }
-
-    const body = (await response.json()) as unknown;
-    if (!isGenerationResponse(body)) {
-      throw new Error(t("generationInvalidResponse"));
-    }
-
+  async function fetchGenerationRecord(recordId: string, signal?: AbortSignal): Promise<GenerationRecord> {
+    const response = await fetch(`/api/generations/${encodeURIComponent(recordId)}`, { signal });
+    if (!response.ok) throw new GenerationHttpError(await readErrorMessage(response, locale, t), response.status);
+    const body: unknown = await response.json();
+    if (!isGenerationResponse(body) || body.record.id !== recordId) throw new Error(t("generationInvalidResponse"));
     return body.record;
   }
 
   function finishPolledGeneration(record: GenerationRecord, placeholderSet: ActiveGenerationPlaceholders, notify: boolean): void {
     const editor = editorRef.current;
-    const livePlaceholderSet = editor ? placeholderSetForGenerationRecord(editor, record) ?? placeholderSet : placeholderSet;
-    const insertedCount = editor && livePlaceholderSet.placements.length > 0 ? replaceGenerationPlaceholders(editor, livePlaceholderSet, record, t) : 0;
-    if (editor && livePlaceholderSet.placements.length > 0) {
-      void saveProjectSnapshot(editor);
-    }
-    const failedCount =
-      record.outputs.filter((output) => output.status === "failed").length +
-      Math.max(0, livePlaceholderSet.placements.length - record.outputs.length);
+    const insertedCount = editor ? replaceGenerationPlaceholders(editor, placeholderSet, record, t) : 0;
+    if (editor && placeholderSet.placements.length) void saveProjectSnapshot(editor);
+    const failedCount = record.outputs.filter((output) => output.status === "failed").length;
     const cloudFailedCount = cloudFailureCount(record);
 
     if (!notify) {
@@ -5175,276 +5100,244 @@ export function App() {
       return;
     }
 
-    if (record.status === "failed" || record.status === "cancelled") {
+    if (record.status === "failed") {
       setGenerationError(generationFailureMessage(record, t));
     }
   }
 
-  function startGenerationPolling(
-    record: GenerationRecord,
-    placeholderSet: ActiveGenerationPlaceholders | undefined,
-    options: { notify?: boolean } = {}
-  ): void {
-    if (!isActiveGenerationRecord(record) || activeGenerationsRef.current.has(record.id)) {
-      return;
-    }
-
-    const editor = editorRef.current;
-    const controller = new AbortController();
-    activeGenerationsRef.current.set(record.id, {
-      requestId: record.id,
-      controller,
-      placeholderSet: placeholderSet ?? (editor ? placeholderSetForGenerationRecord(editor, record) : undefined) ?? {
-        requestId: record.id,
-        placements: []
-      }
-    });
+  function registerTask(placeholderSet: ActiveGenerationPlaceholders, submitting = false): ActiveGenerationTask {
+    const task = { requestId: placeholderSet.requestId, placeholderSet, controller: new AbortController(), submitting };
+    activeGenerationsRef.current.set(task.requestId, task);
     setActiveGenerationCount(activeGenerationsRef.current.size);
-    void pollGenerationUntilComplete(record.id, options.notify === true);
+    return task;
   }
 
-  async function pollGenerationUntilComplete(recordId: string, notify: boolean): Promise<void> {
-    while (true) {
-      const task = activeGenerationsRef.current.get(recordId);
-      if (!task) {
-        return;
-      }
+  function closeTask(task: ActiveGenerationTask) {
+    if (activeGenerationsRef.current.get(task.requestId) !== task) return;
+    activeGenerationsRef.current.delete(task.requestId);
+    task.controller.abort();
+    setActiveGenerationCount(activeGenerationsRef.current.size);
+  }
 
+  function failLocalTask(task: ActiveGenerationTask, message: string, cancelled = false) {
+    const { requestId, placeholderSet } = task;
+    const editor = editorRef.current;
+    if (editor) {
+      if (cancelled) deleteLoadingGenerationPlaceholders(editor, placeholderSet);
+      else markGenerationPlaceholdersFailed(editor, placeholderSet, message);
+      void saveProjectSnapshot(editor);
+    }
+    setGenerationHistory((history) => keepRecentTasks(history.map((record) => record.id === requestId
+      ? { ...record, status: cancelled ? "cancelled" : "failed", error: message, completedAt: new Date().toISOString() } : record)));
+    if (cancelled) setGenerationMessage(t("generationUnknownCancel"));
+    else setGenerationError(message);
+    closeTask(task);
+  }
+
+  function showTaskSyncError(task: ActiveGenerationTask, message: string) {
+    task.syncError = message;
+    setGenerationError(message);
+  }
+
+  async function acceptTaskRecord(task: ActiveGenerationTask, record: GenerationRecord, notify: boolean) {
+    if (record.id !== task.requestId) throw new Error(t("generationInvalidResponse"));
+    const { signal } = task.controller;
+    if (signal.aborted) return;
+    const { syncError } = task;
+    if (syncError) {
+      task.syncError = undefined;
+      setGenerationError((message) => message === syncError ? "" : message);
+    }
+    if (isActiveGenerationRecord(record)) {
+      upsertGenerationHistoryRecord(record);
+      return;
+    }
+    await preloadGenerationRecordPreviews(record, signal);
+    if (signal.aborted) return;
+    upsertGenerationHistoryRecord(record);
+    closeTask(task);
+    finishPolledGeneration(record, task.placeholderSet, notify);
+    if (record.status === "cancelled" && task.cancelRequested) setGenerationMessage(t("generationUnknownCancel"));
+  }
+
+  async function pollGeneration(task: ActiveGenerationTask, notify: boolean, uncertainPost?: string) {
+    const { signal } = task.controller;
+    let missing = 0;
+    while (!signal.aborted) {
       try {
-        await waitForGenerationPollInterval(task.controller.signal);
-        const record = await fetchGenerationRecord(recordId, task.controller.signal);
-        upsertGenerationHistoryRecord(record);
-
-        if (!isTerminalGenerationRecord(record)) {
-          continue;
-        }
-
-        await preloadGenerationRecordPreviews(record, task.controller.signal);
-        finishPolledGeneration(record, task.placeholderSet, notify);
-        activeGenerationsRef.current.delete(recordId);
-        setActiveGenerationCount(activeGenerationsRef.current.size);
-        return;
+        await waitForGenerationPollInterval(signal);
+        const record = await fetchGenerationRecord(task.requestId, signal);
+        uncertainPost = undefined;
+        task.submitting = false;
+        await acceptTaskRecord(task, record, notify);
+        if (task.cancelRequested && !signal.aborted) await cancelGeneration(task.requestId);
       } catch (error) {
-        if (task.controller.signal.aborted) {
+        if (signal.aborted) return;
+        if (error instanceof GenerationHttpError && [400, 401, 403, 404, 410].includes(error.status)) {
+          if (error.status === 404 && uncertainPost && ++missing < 5) continue;
+          failLocalTask(task, error.status === 404 ? uncertainPost || t("compareInterrupted") : error.message);
           return;
         }
-
-        if (notify) {
-          setGenerationError(error instanceof Error ? error.message : t("generationErrorDefault"));
-        }
+        if (notify) showTaskSyncError(task, t("taskCheckingSubmission"));
       }
     }
   }
 
-  function recoverActiveGenerationPolling(editor: Editor | null = editorRef.current): void {
-    if (!editor) {
-      return;
+  function recoverActiveGenerationPolling(editor: Editor) {
+    const groups = indexPlaceholders(editor, "loading");
+    const records = new Map(generationHistoryRef.current.map((record) => [record.id, record]));
+    for (const record of records.values()) {
+      if (isActiveGenerationRecord(record) && !groups.has(record.id)) {
+        groups.set(record.id, { requestId: record.id, placements: [] });
+      }
     }
+    for (const [id, placeholders] of groups) {
+      if (activeGenerationsRef.current.has(id)) continue;
+      const record = records.get(id);
+      if (record && !isActiveGenerationRecord(record)) finishPolledGeneration(record, placeholders, false);
+      else void pollGeneration(registerTask(placeholders), false);
+    }
+  }
 
-    generationHistoryRef.current.forEach((record) => {
-      const placeholderSet = placeholderSetForGenerationRecord(editor, record);
-      if (isActiveGenerationRecord(record)) {
-        startGenerationPolling(record, placeholderSet, { notify: false });
+  async function postGeneration(
+    task: ActiveGenerationTask, input: GenerationSubmitInput, mode: GenerationMode,
+    references: Promise<{ referenceImages?: ReferenceImageInput[]; referenceAssetIds?: string[] }>
+  ) {
+    const { requestId, controller: { signal } } = task;
+    let record: GenerationRecord;
+    let submitted = false;
+    try {
+      const reference = await references;
+      if (signal.aborted) return;
+      if (task.cancelRequested) {
+        failLocalTask(task, t("generationUnknownCancel"), true);
         return;
       }
-
-      if (placeholderSet && isTerminalGenerationRecord(record)) {
-        finishPolledGeneration(record, placeholderSet, false);
+      submitted = true;
+      const response = await fetch(mode === "reference" ? "/api/images/edit" : "/api/images/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...input, prompt: input.prompt.trim(), clientRequestId: requestId, ...reference }),
+        signal
+      });
+      if (!response.ok) throw new GenerationHttpError(await readErrorMessage(response, locale, t), response.status);
+      const body = await response.json() as unknown;
+      if (!isGenerationResponse(body) || body.record.id !== requestId) throw new Error(t("generationInvalidResponse"));
+      record = body.record;
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : t("generationErrorDefault");
+      if (!submitted || (error instanceof GenerationHttpError && error.status < 500 && ![408, 409].includes(error.status))) {
+        failLocalTask(task, message, !submitted && task.cancelRequested);
+      } else {
+        // A lost response is not a rejection. Reconcile by ID without repeating the POST.
+        showTaskSyncError(task, t("taskCheckingSubmission"));
+        void pollGeneration(task, true, message);
       }
-    });
+      return;
+    }
+    if (signal.aborted) return;
+    task.submitting = false;
+    await acceptTaskRecord(task, record, true);
+    if (task.cancelRequested && !signal.aborted) await cancelGeneration(requestId);
+    if (!signal.aborted) void pollGeneration(task, true);
   }
 
-  useEffect(() => {
-    if (!isProjectLoaded) {
-      return;
-    }
-
-    recoverActiveGenerationPolling();
-  }, [generationHistory, isProjectLoaded]);
-
   async function executeGeneration(
-    input: GenerationSubmitInput,
-    requestMode: GenerationMode,
-    resolveReference?: (signal: AbortSignal) => Promise<GenerationReferenceInput | undefined>,
-    referenceAssetIds?: string[],
-    references?: ReferenceSelectionItem[]
-  ): Promise<void> {
-    setGenerationError("");
-    setGenerationMessage("");
-    setGenerationWarning("");
-
-    const inputValidationMessage = generationValidationMessage(input.prompt, input.size.width, input.size.height, t, locale);
-    if (inputValidationMessage) {
-      setGenerationWarning(inputValidationMessage);
-      return;
-    }
-
+    inputs: GenerationSubmitInput[], mode: GenerationMode,
+    options: { references?: ReferenceSelectionItem[]; assetIds?: string[]; retry?: GenerationRecord } = {}
+  ) {
     const editor = editorRef.current;
-    if (!editor) {
+    const first = inputs[0];
+    if (!editor || !first) {
       setGenerationError(t("generationCanvasNotReady"));
       return;
     }
-
-    requestGenerationNotificationPermission();
-
-    const controller = new AbortController();
-    const generationId = crypto.randomUUID();
-    const placeholderSet = createGenerationPlaceholders(editor, input, generationId, {
-      references: requestMode === "reference" ? references : undefined,
-      selectPlaceholders: requestMode !== "reference"
-    });
-    const temporaryRecord = createTemporaryGenerationRecord({
-      requestId: generationId,
-      submitInput: input,
-      requestMode,
-      referenceAssetIds
-    });
-
-    activeGenerationsRef.current.set(generationId, {
-      requestId: generationId,
-      controller,
-      placeholderSet
-    });
-    setActiveGenerationCount(activeGenerationsRef.current.size);
-    upsertGenerationHistoryRecord(temporaryRecord, { promote: true });
-    void saveProjectSnapshot(editor);
-
-    try {
-      const referenceForRequest = requestMode === "reference" ? await resolveReference?.(controller.signal) : undefined;
-      if (requestMode === "reference" && (!referenceForRequest || referenceForRequest.referenceImages.length === 0)) {
-        throw new Error(t("generationRequireReference", { max: MAX_REFERENCE_IMAGES }));
-      }
-
-      const requestBody: Record<string, unknown> = {
-        clientRequestId: generationId,
-        prompt: input.prompt.trim(),
-        presetId: input.presetId,
-        sizePresetId: input.sizePresetId,
-        size: input.size,
-        quality: input.quality,
-        model: input.model,
-        providerSourceId: input.providerSourceId ?? selectedImageSource,
-        outputFormat: input.outputFormat,
-        count: input.count
-      };
-
-      if (requestMode === "reference" && referenceForRequest) {
-        requestBody.referenceImages = referenceForRequest.referenceImages;
-        if (referenceForRequest.referenceAssetIds?.length) {
-          requestBody.referenceAssetIds = referenceForRequest.referenceAssetIds;
-        }
-      }
-
-      const response = await fetch(requestMode === "reference" ? "/api/images/edit" : "/api/images/generate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
-      });
-
-      if (!response.ok) {
-        throw new Error(await readErrorMessage(response, locale, t));
-      }
-
-      const body = (await response.json()) as unknown;
-      if (!isGenerationResponse(body)) {
-        throw new Error(t("generationInvalidResponse"));
-      }
-
-      if (controller.signal.aborted || !activeGenerationsRef.current.has(generationId)) {
-        return;
-      }
-
-      upsertGenerationHistoryRecord(body.record);
-      void saveProjectSnapshot(editor);
-      if (isTerminalGenerationRecord(body.record)) {
-        await preloadGenerationRecordPreviews(body.record, controller.signal);
-        finishPolledGeneration(body.record, placeholderSet, true);
-        if (activeGenerationsRef.current.delete(generationId)) {
-          setActiveGenerationCount(activeGenerationsRef.current.size);
-        }
-        return;
-      }
-
-      void pollGenerationUntilComplete(generationId, true);
-    } catch (error) {
-      if (controller.signal.aborted || !activeGenerationsRef.current.has(generationId)) {
-        return;
-      }
-
-      const message = error instanceof Error ? error.message : t("generationErrorDefault");
-      try {
-        const recoveredRecord = await fetchGenerationRecord(generationId, controller.signal);
-        upsertGenerationHistoryRecord(recoveredRecord);
-        if (isTerminalGenerationRecord(recoveredRecord)) {
-          await preloadGenerationRecordPreviews(recoveredRecord, controller.signal);
-          finishPolledGeneration(recoveredRecord, placeholderSet, true);
-          if (activeGenerationsRef.current.delete(generationId)) {
-            setActiveGenerationCount(activeGenerationsRef.current.size);
-          }
-          return;
-        }
-
-        void pollGenerationUntilComplete(generationId, true);
-        return;
-      } catch {
-        if (controller.signal.aborted || !activeGenerationsRef.current.has(generationId)) {
-          return;
-        }
-      }
-
-      markGenerationPlaceholdersFailed(editor, placeholderSet, message);
-      void saveProjectSnapshot(editor);
-      setGenerationHistory((history) =>
-        history.map((record) => (record.id === temporaryRecord.id ? { ...record, status: "failed", error: message } : record))
-      );
-      setGenerationError(message);
-      if (activeGenerationsRef.current.delete(generationId)) {
-        setActiveGenerationCount(activeGenerationsRef.current.size);
-      }
+    const warning = generationValidationMessage(first.prompt, first.size.width, first.size.height, t, locale);
+    if (warning) {
+      setGenerationWarning(warning);
+      return;
     }
-  }
-
-  async function submitGeneration(): Promise<void> {
-    const input: GenerationSubmitInput = {
-      providerSourceId: selectedImageSource,
-      model: imageModel || undefined,
-      prompt: trimmedPrompt,
-      presetId: stylePreset,
-      sizePresetId,
-      size: {
-        width,
-        height
-      },
-      quality,
-      outputFormat,
-      count
-    };
-
-    if (generationMode === "reference") {
-      await executeGeneration(input, "reference", async (signal) => {
-        if (referenceSelection.status !== "ready") {
-          return undefined;
-        }
-
-        const referenceAssetIds = referenceAssetIdsForSelection(referenceSelection);
-
-        return {
-          referenceImages: await Promise.all(referenceSelection.references.map((reference) => readReferenceImage(reference, signal, t))),
-          referenceAssetIds
-        };
-      }, referenceSelection.status === "ready"
-        ? referenceAssetIdsForSelection(referenceSelection)
-        : undefined, referenceSelection.status === "ready" ? referenceSelection.references : undefined);
+    const { references = [], assetIds, retry } = options;
+    if (mode === "reference" && !assetIds?.length && !references.length) {
+      setGenerationWarning(t("compareMissingReference"));
       return;
     }
 
-    await executeGeneration(input, "text");
+    setGenerationError("");
+    setGenerationMessage("");
+    setGenerationWarning("");
+    requestGenerationNotificationPermission();
+    const total = inputs.reduce((sum, input) => sum + input.count, 0);
+    const comparison = !retry && inputs.length > 1;
+    const cell = displaySize(first.size);
+    const grid = generationGrid(total, comparison ? inputs.length : 1, cell, editor.getViewportPageBounds().center,
+      references.filter((r) => r.canvasWidth > 0).map((r) => ({
+        x: r.canvasX, y: r.canvasY, w: r.canvasWidth, h: r.canvasHeight
+      })));
+    const previous = new Map<number, GenerationPlaceholderPlacement>();
+    if (retry) {
+      for (const placement of indexPlaceholders(editor, "failed").get(retry.id)?.placements ?? []) {
+        const shape = editor.getShape(placement.id);
+        if (isGenerationPlaceholderShape(shape)) previous.set(shape.props.outputIndex, placement);
+      }
+    }
+    const failed = retry ? retrySlots(retry) : [];
+    const missingSlot = failed.some((index) => !previous.has(index));
+    const occupied = missingSlot ? editor.getCurrentPageShapes().flatMap((shape) => {
+      if (shape.type !== "image" && !isGenerationPlaceholderShape(shape)) return [];
+      const bounds = editor.getShapePageBounds(shape);
+      return bounds ? [{ x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h }] : [];
+    }) : [];
+    const tasks: ActiveGenerationTask[] = [];
+    let offset = 0;
+    editor.run(() => {
+      inputs.forEach((input, column) => {
+        const id = crypto.randomUUID();
+        const provider = sources.find((source) => source.id === input.providerSourceId)?.label;
+        let label = comparison || missingSlot ? [provider, input.model].filter(Boolean).join(" · ") : undefined;
+        const placements = Array.from({ length: input.count }, (_, row) => {
+          const index = comparison ? row * inputs.length + column : offset++;
+          const prior = previous.get(failed[index]);
+          if (prior) {
+            if (editor.getShape(prior.id)?.meta.comparison) label = [provider, input.model].filter(Boolean).join(" · ");
+            editor.deleteShape(prior.id);
+          }
+          const point = retry && !prior ? freeRetryPosition(grid[index], cell, occupied) : grid[index];
+          if (retry && !prior) occupied.push({ ...point, w: cell.width, h: cell.height });
+          return { ...cell, ...point, targetWidth: input.size.width, targetHeight: input.size.height,
+            ...prior, id: createTldrawShapeId() };
+        });
+        const placeholders = createGenerationPlaceholdersFromPlacements(editor, placements, id, {
+          selectPlaceholders: false, comparison: label
+        });
+        tasks.push(registerTask(placeholders, true));
+        upsertGenerationHistoryRecord(createTemporaryGenerationRecord(id, input, mode, provider, assetIds), { promote: true });
+      });
+      if (mode === "text") editor.select(...tasks.flatMap(({ placeholderSet }) => placeholderSet.placements.map((p) => p.id)));
+    });
+    void saveProjectSnapshot(editor);
+    const reference = assetIds?.length ? Promise.resolve({ referenceAssetIds: assetIds }) :
+      Promise.all(references.map((item) => readReferenceImage(item, new AbortController().signal, t)))
+        .then((images) => images.length ? { referenceImages: images } : {});
+    await Promise.all(tasks.map((task, index) => postGeneration(task, inputs[index], mode, reference)));
+  }
+
+  async function submitGeneration() {
+    if (!canGenerate || !selectedTargets.jobs) return;
+    const selection = generationMode === "reference" && referenceSelection.status === "ready" ? referenceSelection : undefined;
+    const inputs = selectedTargets.jobs.map((target) => ({
+      ...target, prompt: trimmedPrompt, presetId: stylePreset, sizePresetId, size: { width, height }, quality, outputFormat, count
+    }));
+    await executeGeneration(inputs, generationMode, {
+      references: selection?.references, assetIds: selection && referenceAssetIdsForSelection(selection)
+    });
   }
 
   function cancelReferenceSelection(): void {
+    restoredSelection.current = undefined;
+    reuseVersion.current++;
+    setRestoredReferences(undefined);
     editorRef.current?.selectNone();
     setReferenceSelection(missingReferenceSelection(t));
     setGenerationError("");
@@ -5466,7 +5359,7 @@ export function App() {
     const shapeId = findCanvasImageShape(editor, record);
     if (!shapeId) {
       const activeTask = activeGenerationsRef.current.get(record.id);
-      const recoveredPlaceholderSet = placeholderSetForGenerationRecord(editor, record);
+      const recoveredPlaceholderSet = activeTask ? undefined : indexPlaceholders(editor).get(record.id);
       const placeholderId = activeTask
         ? firstLiveGenerationPlaceholder(editor, activeTask.placeholderSet)
         : recoveredPlaceholderSet
@@ -5504,46 +5397,110 @@ export function App() {
     setGenerationMessage(t("generationLocateSucceeded"));
   }
 
-  async function rerunHistoryRecord(record: GenerationRecord): Promise<void> {
-    const nextPresetId = coerceStylePresetId(record.presetId);
-    const nextSizePresetId = sizePresetIdForSize(record.size.width, record.size.height);
-    const nextCount = coerceGenerationCount(record.count);
+  function storedReferences(ids: string[]): ReferenceSelectionItem[] {
+    const editor = editorRef.current;
+    const byId = new Map<string, ReferenceSelectionItem>();
+    if (editor && ids.length) {
+      for (const shape of editor.getCurrentPageShapes()) {
+        if (shape.type !== "image") continue;
+        const asset = shape.props.assetId ? editor.getAsset(shape.props.assetId) : undefined;
+        const id = getLocalAssetId(asset, getImageSourceUrl(shape, asset));
+        if (!id || !ids.includes(id) || byId.has(id)) continue;
+        const bounds = editor.getShapePageBounds(shape);
+        byId.set(id, {
+          assetId: shape.props.assetId, localAssetId: id, name: getReferenceName(asset, assetInlineUrl(id)),
+          sourceUrl: assetPreviewUrl(id, 256),
+          width: asset?.type === "image" ? asset.props.w : shape.props.w,
+          height: asset?.type === "image" ? asset.props.h : shape.props.h,
+          canvasX: bounds?.x ?? shape.x, canvasY: bounds?.y ?? shape.y,
+          canvasWidth: bounds?.w ?? shape.props.w, canvasHeight: bounds?.h ?? shape.props.h
+        });
+      }
+    }
+    return ids.map((id) => byId.get(id) ?? {
+      assetId: null, localAssetId: id, name: id, sourceUrl: assetPreviewUrl(id, 256),
+      width: 0, height: 0, canvasX: 0, canvasY: 0, canvasWidth: 0, canvasHeight: 0
+    });
+  }
 
+  function reuseRecord(record: GenerationRecord) {
+    const version = ++reuseVersion.current;
+    const ids = referenceAssetIdsForRecord(record);
+    const edit = record.mode === "edit";
+    const refs = storedReferences(ids);
+    const missing = { status: "unreadable", hint: t("compareMissingReference") } as const;
+    restoredSelection.current = edit ? editorRef.current?.getSelectedShapeIds().join(",") ?? "" : undefined;
+    if (edit && refs.some((ref) => !ref.width)) {
+      setRestoredReferences({ status: "none", hint: t("checkingReference") });
+      void Promise.all(refs.map(async (ref) => {
+        if (ref.width) return ref;
+        const size = await fetchAssetMetadata(ref.localAssetId!);
+        return size ? { ...ref, width: size.width, height: size.height } : ref;
+      })).then((references) => {
+        if (version !== reuseVersion.current) return;
+        setRestoredReferences(references.every((ref) => ref.width)
+          ? { status: "ready", references, hint: t("compareReference") } : missing);
+      });
+    } else {
+      setRestoredReferences(!edit ? undefined : refs.length
+        ? { status: "ready", references: refs, hint: t("compareReference") } : missing);
+    }
     setPrompt(record.prompt);
-    setStylePreset(nextPresetId);
-    setSizePresetId(nextSizePresetId);
+    setStylePreset(coerceStylePresetId(record.presetId));
     setWidth(record.size.width);
     setHeight(record.size.height);
     syncSizeSelection(record.size.width, record.size.height);
     setQuality(record.quality);
-    setImageModel(record.model ?? "");
+    setManualTarget({
+      providerSourceId: isProviderSourceId(record.providerSourceId) ? record.providerSourceId : undefined,
+      model: record.model
+    });
+    setExtraTargets([]);
     setOutputFormat(record.outputFormat);
-    setCount(nextCount);
+    setCount(coerceGenerationCount(record.count));
+    setGenerationMode(edit ? "reference" : "text");
+    setPanelTab("manual");
+    setGenerationError("");
+    setGenerationWarning("");
+    setGenerationMessage(t("compareReuse"));
+    navigateToRoute("canvas");
+    setIsAiPanelOpen(true);
+    document.querySelector<HTMLElement>('[data-tab="manual"].ai-panel-body')?.scrollTo(0, 0);
+  }
 
-    const referenceAssetIds = referenceAssetIdsForRecord(record);
-    const nextGenerationMode: GenerationMode = referenceAssetIds.length > 0 ? "reference" : "text";
-    setGenerationMode(nextGenerationMode);
+  async function reuseById(id: string) {
+    const version = ++reuseVersion.current;
+    try {
+      const record = generationHistoryRef.current.find((row) => row.id === id) ?? await fetchGenerationRecord(id);
+      if (reuseVersion.current === version) reuseRecord(record);
+    } catch {
+      if (reuseVersion.current === version) {
+        setGenerationError(t("compareUnknown"));
+        navigateToRoute("canvas");
+        setPanelTab("manual");
+        setIsAiPanelOpen(true);
+      }
+    }
+  }
 
-    await executeGeneration(
-      {
-        prompt: record.prompt,
-        presetId: nextPresetId,
-        sizePresetId: nextSizePresetId,
-        size: record.size,
-        quality: record.quality,
-        model: record.model,
-        outputFormat: record.outputFormat,
-        count: nextCount
-      },
-      nextGenerationMode,
-      referenceAssetIds.length > 0
-        ? async (signal) => ({
-            referenceImages: await Promise.all(referenceAssetIds.map((referenceAssetId) => readStoredReferenceImage(referenceAssetId, signal, t))),
-            referenceAssetIds
-          })
-        : undefined,
-      referenceAssetIds.length > 0 ? referenceAssetIds : undefined
-    );
+  async function rerunHistoryRecord(record: GenerationRecord, sourceId?: ProviderSourceId, failedOnly = false) {
+    const providerSourceId = retryProvider(sources, record.providerSourceId, sourceId)?.id;
+    if (!providerSourceId) {
+      throw new Error(t("compareUnavailable"));
+    }
+    const assetIds = referenceAssetIdsForRecord(record);
+    if (record.mode === "edit" && !assetIds.length) throw new Error(t("compareMissingReference"));
+    const retry = failedOnly || record.status === "failed" ? record : undefined;
+    const count = retry ? retrySlots(record).length : record.count;
+    if (!count || !GENERATION_COUNTS.includes(count as GenerationCount)) return;
+    await executeGeneration([{
+      prompt: record.prompt, presetId: coerceStylePresetId(record.presetId),
+      sizePresetId: sizePresetIdForSize(record.size.width, record.size.height),
+      size: record.size, quality: record.quality, outputFormat: record.outputFormat,
+      model: record.model, providerSourceId, count: count as GenerationCount
+    }], record.mode === "edit" ? "reference" : "text", {
+      retry, assetIds, references: storedReferences(assetIds)
+    });
   }
 
   function downloadHistoryRecord(record: GenerationRecord): void {
@@ -5558,97 +5515,28 @@ export function App() {
     setGenerationMessage(t("generationDownloadOpened"));
   }
 
-  function reuseGalleryImage(item: GalleryImageItem): void {
-    const nextPresetId = coerceStylePresetId(item.presetId);
-    const nextSizePresetId = sizePresetIdForSize(item.size.width, item.size.height);
-
-    setPrompt(item.prompt);
-    setStylePreset(nextPresetId);
-    setSizePresetId(nextSizePresetId);
-    setWidth(item.size.width);
-    setHeight(item.size.height);
-    syncSizeSelection(item.size.width, item.size.height);
-    setQuality(item.quality);
-    setImageModel(item.model ?? "");
-    setOutputFormat(item.outputFormat);
-    setCount(1);
-    setGenerationMode("text");
-    setGenerationError("");
-    setGenerationWarning("");
-    setGenerationMessage(t("generationGalleryReused"));
-    navigateToRoute("canvas");
-    if (isMobileDrawer) {
-      setIsAiPanelOpen(true);
-    }
+  function reuseGalleryImage(item: GalleryImageItem) {
+    void reuseById(item.generationId);
   }
 
-  function removeGalleryOutputFromHistory(outputId: string): void {
-    setGenerationHistory((history) =>
-      history.flatMap((record) => {
-        const nextOutputs = record.outputs.filter((output) => output.id !== outputId);
-        if (nextOutputs.length === record.outputs.length) {
-          return [record];
-        }
-        if (nextOutputs.length === 0) {
-          return [];
-        }
-        return [
-          {
-            ...record,
-            outputs: nextOutputs
-          }
-        ];
-      })
-    );
+  function removeGalleryOutputs(removed: Set<string>): void {
+    if (!removed.size) return;
+    setGenerationHistory((history) => history.flatMap((record) => {
+      const outputs = record.outputs.filter((item) => !removed.has(item.id));
+      if (record.outputs.length === outputs.length) return [record];
+      return outputs.length ? [{ ...record, outputs }] : [];
+    }));
   }
 
-  async function deleteGalleryRecordsForCanvasAssetIds(assetIds: string[], canvasAssetIds: string[]): Promise<void> {
-    if (assetIds.length === 0) {
-      return;
-    }
-
-    try {
-      const response = await fetch("/api/gallery/assets", {
-        method: "DELETE",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ assetIds })
-      });
-
-      if (!response.ok) {
-        return;
-      }
-
-      const body = (await response.json()) as unknown;
-      if (!isRecord(body) || !Array.isArray(body.deletedOutputIds)) {
-        return;
-      }
-
-      body.deletedOutputIds
-        .filter((outputId): outputId is string => typeof outputId === "string")
-        .forEach(removeGalleryOutputFromHistory);
-
-      await Promise.all(
-        assetIds.map((assetId) => deleteUnreferencedAssetForAsset(assetId, canvasAssetIds).catch(() => undefined))
-      );
-    } catch {
-      // Canvas deletion should not be blocked if Gallery cleanup cannot be reached.
-    }
-  }
-
-  async function deleteUnreferencedAssetForAsset(assetId: string, canvasAssetIds: string[]): Promise<void> {
-    const response = await fetch(`/api/assets/${encodeURIComponent(assetId)}/orphan`, {
+  async function deleteGalleryRecordsForCanvasAssetIds(assetIds: string[]): Promise<void> {
+    const response = await fetch("/api/gallery/assets", {
       method: "DELETE",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ canvasAssetIds })
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assetIds })
     });
-
-    if (!response.ok) {
-      throw new Error(`Asset cleanup failed for asset ${assetId}.`);
-    }
+    if (!response.ok) throw new Error(await readErrorMessage(response, locale, t));
+    const body = await response.json() as { deletedOutputIds: string[] };
+    removeGalleryOutputs(new Set(body.deletedOutputIds));
   }
 
   async function copyHistoryPrompt(record: GenerationRecord): Promise<void> {
@@ -5672,40 +5560,22 @@ export function App() {
 
   async function cancelGeneration(requestId: string): Promise<void> {
     const task = activeGenerationsRef.current.get(requestId);
-    if (!task) {
-      return;
-    }
-
-    setGenerationError("");
-    setGenerationWarning("");
-
+    if (!task || task.cancelling) return;
+    task.cancelRequested = true;
+    if (task.submitting) return;
+    task.cancelling = true;
     try {
       const response = await fetch(`/api/generations/${encodeURIComponent(requestId)}/cancel`, {
-        method: "POST"
+        method: "POST", signal: task.controller.signal
       });
-
-      if (!response.ok) {
-        throw new Error(await readErrorMessage(response, locale, t));
-      }
-
-      const body = (await response.json()) as unknown;
-      if (!isGenerationResponse(body)) {
-        throw new Error(t("generationInvalidResponse"));
-      }
-
-      task.controller.abort();
-      const editor = editorRef.current;
-      if (editor) {
-        markGenerationPlaceholdersFailed(editor, task.placeholderSet, body.record.error ?? t("generationUnknownCancel"));
-        void saveProjectSnapshot(editor);
-      }
-
-      activeGenerationsRef.current.delete(requestId);
-      setActiveGenerationCount(activeGenerationsRef.current.size);
-      upsertGenerationHistoryRecord(body.record);
-      setGenerationMessage(t("generationUnknownCancel"));
+      if (!response.ok) throw new Error(await readErrorMessage(response, locale, t));
+      const body: unknown = await response.json();
+      if (!isGenerationResponse(body)) throw new Error(t("generationInvalidResponse"));
+      await acceptTaskRecord(task, body.record, false);
     } catch (error) {
-      setGenerationError(error instanceof Error ? error.message : t("generationErrorDefault"));
+      if (!task.controller.signal.aborted) showTaskSyncError(task, error instanceof Error ? error.message : t("generationErrorDefault"));
+    } finally {
+      task.cancelling = false;
     }
   }
 
@@ -5935,8 +5805,7 @@ export function App() {
       socket.close(1000, "agent_conversation_reset");
     }
 
-    pendingAgentSelectedReferencesRef.current.clear();
-    agentPlanSelectedReferencesRef.current.clear();
+
     agentPlanCreatedRunIdsRef.current.clear();
     agentUserInputRunIdsRef.current.clear();
     agentOutputPlacementCountsRef.current.clear();
@@ -6074,60 +5943,22 @@ export function App() {
     );
   }
 
-  function isAgentStreamEventForActiveRun(event: Pick<AgentServerEvent, "runId">): boolean {
-    const activeRunId = activeAgentRunIdRef.current;
-    return Boolean(activeRunId && (!event.runId || event.runId === activeRunId));
-  }
-
   function isStaleAgentRunEvent(event: Pick<AgentServerEvent, "runId">): boolean {
     const activeRunId = activeAgentRunIdRef.current;
     return Boolean(event.runId && (!activeRunId || event.runId !== activeRunId));
   }
 
-  function runIdForAgentEvent(event: Pick<AgentServerEvent, "runId">): string | undefined {
-    return event.runId ?? activeAgentRunIdRef.current ?? undefined;
-  }
-
-  function appendAgentStreamDelta(role: Extract<AgentChatMessageRole, "assistant" | "thinking">, delta: string, runId?: string): void {
+  function appendAgentAssistantDelta(delta: string, runId?: string): void {
     if (!delta) {
       return;
     }
 
-    setAgentMessages((messages) => {
-      const lastMessage = messages[messages.length - 1];
-      if (lastMessage?.role === role && !lastMessage.plan && lastMessage.runId === runId) {
-        if (!lastMessage.content && !delta.trim()) {
-          return messages;
-        }
-
-        return [
-          ...messages.slice(0, -1),
-          {
-            ...lastMessage,
-            content: `${lastMessage.content}${delta}`
-          }
-        ];
-      }
-
-      if (!delta.trim()) {
-        return messages;
-      }
-
-      return [
-        ...messages,
-        {
-          id: `agent-message-${crypto.randomUUID()}`,
-          role,
-          content: delta,
-          timestamp: new Date().toISOString(),
-          runId
-        }
-      ];
-    });
-  }
-
-  function appendAgentAssistantDelta(delta: string, runId?: string): void {
-    appendAgentStreamDelta("assistant", delta, runId);
+    setAgentMessages((messages) =>
+      appendAgentStreamDelta(messages, "assistant", delta, runId, () => ({
+        id: `agent-message-${crypto.randomUUID()}`,
+        timestamp: new Date().toISOString()
+      }))
+    );
   }
 
   function upsertAgentThinkingSummary(runId?: string): void {
@@ -6167,13 +5998,6 @@ export function App() {
         }
       ];
     });
-  }
-
-  function appendAgentThinkingDelta(delta: string, runId?: string): void {
-    if (!delta.trim()) {
-      return;
-    }
-    upsertAgentThinkingSummary(runId);
   }
 
   function appendAgentThinkingDetailsDelta(delta: string, runId?: string): void {
@@ -6223,8 +6047,7 @@ export function App() {
   function upsertAgentPlanAttachment(
     plan: GenerationPlan,
     fallbackContent: string,
-    runId?: string,
-    selectedReferences?: AgentSelectedCanvasReference[]
+    runId?: string
   ): void {
     setAgentMessages((messages) => {
       let existingIndex = -1;
@@ -6566,20 +6389,20 @@ export function App() {
             count: event.referenceCount,
             indexes: agentContextIndexesLabel(event.referenceIndexes)
           }),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "assistant_delta":
-        if (!isAgentStreamEventForActiveRun(event)) {
+        if (!isAgentStreamEventForActiveRun(event, activeAgentRunIdRef.current)) {
           return;
         }
-        appendAgentAssistantDelta(event.delta, runIdForAgentEvent(event));
+        appendAgentAssistantDelta(event.delta, runIdForAgentEvent(event, activeAgentRunIdRef.current));
         return;
       case "assistant_thinking_delta":
-        if (!isAgentStreamEventForActiveRun(event)) {
+        if (!isAgentStreamEventForActiveRun(event, activeAgentRunIdRef.current)) {
           return;
         }
-        appendAgentThinkingDetailsDelta(event.delta, runIdForAgentEvent(event));
+        appendAgentThinkingDetailsDelta(event.delta, runIdForAgentEvent(event, activeAgentRunIdRef.current));
         return;
       case "tool_call":
         return;
@@ -6591,28 +6414,21 @@ export function App() {
           addAgentMessage({
             role: "error",
             content: t("agentInvalidEvent"),
-            runId: runIdForAgentEvent(event)
+            runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
           });
           return;
         }
         {
-          const eventRunId = runIdForAgentEvent(event);
+          const eventRunId = runIdForAgentEvent(event, activeAgentRunIdRef.current);
           if (eventRunId) {
             agentPlanCreatedRunIdsRef.current.add(eventRunId);
           }
-          const selectedReferences = event.runId ? pendingAgentSelectedReferencesRef.current.get(event.runId) : undefined;
-          if (event.runId) {
-            pendingAgentSelectedReferencesRef.current.delete(event.runId);
-          }
-          if (selectedReferences) {
-            agentPlanSelectedReferencesRef.current.set(event.plan.id, selectedReferences);
-          }
+
           clearCanvasAgentPlanNodes(event.plan.id);
           upsertAgentPlanAttachment(
             event.plan,
             t("agentPlanCreated", { title: event.plan.title }),
-            eventRunId,
-            selectedReferences ?? agentPlanSelectedReferencesRef.current.get(event.plan.id)
+            eventRunId
           );
         }
         return;
@@ -6624,17 +6440,16 @@ export function App() {
           addAgentMessage({
             role: "error",
             content: t("agentInvalidEvent"),
-            runId: runIdForAgentEvent(event)
+            runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
           });
           return;
         }
         clearCanvasAgentPlanNodes();
-        syncAgentJobPlaceholdersForPlan(event.plan, runIdForAgentEvent(event));
+        syncAgentJobPlaceholdersForPlan(event.plan, runIdForAgentEvent(event, activeAgentRunIdRef.current));
         upsertAgentPlanAttachment(
           event.plan,
           t("agentPlanUpdated", { title: event.plan.title }),
-          runIdForAgentEvent(event),
-          agentPlanSelectedReferencesRef.current.get(event.plan.id)
+          runIdForAgentEvent(event, activeAgentRunIdRef.current)
         );
         return;
       case "asset_preview":
@@ -6650,7 +6465,7 @@ export function App() {
         addAgentMessage({
           role: "system",
           content: t("agentJobStarted", { jobId: event.jobId }),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "job_completed":
@@ -6658,15 +6473,13 @@ export function App() {
           return;
         }
         if (event.record) {
-          setGenerationHistory((history) =>
-            [event.record as GenerationRecord, ...history.filter((record) => record.id !== event.record?.id)].slice(0, 20)
-          );
+          upsertGenerationHistoryRecord(event.record, { promote: true });
         }
         finishAgentJobPlaceholdersFromOutputs(event);
         addAgentMessage({
           role: "system",
           content: t("agentJobCompleted", { jobId: event.jobId }),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "job_failed":
@@ -6677,7 +6490,7 @@ export function App() {
         addAgentMessage({
           role: "error",
           content: t("agentJobFailed", { jobId: event.jobId, error: event.error }),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "job_blocked":
@@ -6688,18 +6501,15 @@ export function App() {
         addAgentMessage({
           role: "error",
           content: t("agentJobBlocked", { jobId: event.jobId, reason: event.reason }),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "error":
         if (isStaleAgentRunEvent(event)) {
           return;
         }
-        if (event.runId) {
-          pendingAgentSelectedReferencesRef.current.delete(event.runId);
-        }
         {
-          const eventRunId = runIdForAgentEvent(event);
+          const eventRunId = runIdForAgentEvent(event, activeAgentRunIdRef.current);
           const shouldAskUser = event.recoverable && isAgentUserInputErrorCode(event.code);
           if (shouldAskUser && eventRunId) {
             agentUserInputRunIdsRef.current.add(eventRunId);
@@ -6728,9 +6538,6 @@ export function App() {
         if (isStaleAgentRunEvent(event)) {
           return;
         }
-        if (event.runId) {
-          pendingAgentSelectedReferencesRef.current.delete(event.runId);
-        }
         activeAgentRunIdRef.current = null;
         setAgentRunStatus("idle");
         resetAgentSocketReconnectState();
@@ -6738,15 +6545,12 @@ export function App() {
         addAgentMessage({
           role: "system",
           content: event.alreadyCancelled ? t("agentRunAlreadyCancelled") : t("agentRunCancelled"),
-          runId: runIdForAgentEvent(event)
+          runId: runIdForAgentEvent(event, activeAgentRunIdRef.current)
         });
         return;
       case "run_done":
         if (isStaleAgentRunEvent(event)) {
           return;
-        }
-        if (event.runId) {
-          pendingAgentSelectedReferencesRef.current.delete(event.runId);
         }
         if (!event.runId || activeAgentRunIdRef.current === event.runId) {
           activeAgentRunIdRef.current = null;
@@ -6757,7 +6561,7 @@ export function App() {
           deleteAgentJobLoadingPlaceholdersForRun(event.runId);
         }
         {
-          const eventRunId = runIdForAgentEvent(event);
+          const eventRunId = runIdForAgentEvent(event, activeAgentRunIdRef.current);
           if (event.status === "succeeded" && eventRunId && agentPlanCreatedRunIdsRef.current.delete(eventRunId)) {
             return;
           }
@@ -6995,7 +6799,7 @@ export function App() {
   }
 
   async function submitAgentMessage(): Promise<void> {
-    if (!trimmedAgentInput || isAgentRunning) {
+    if (!trimmedAgentInput || isAgentRunning || !canvasProviders) {
       return;
     }
 
@@ -7037,7 +6841,7 @@ export function App() {
         });
       }
 
-      pendingAgentSelectedReferencesRef.current.set(runId, selectedReferences);
+
       const socket = await ensureAgentSocket();
       const message = {
         type: "user_message",
@@ -7053,7 +6857,7 @@ export function App() {
       socket.send(JSON.stringify(message));
       setAgentRunStatus("running");
     } catch (error) {
-      pendingAgentSelectedReferencesRef.current.delete(runId);
+
       activeAgentRunIdRef.current = null;
       setAgentRunStatus("idle");
       stopAgentSocketHeartbeat();
@@ -7132,25 +6936,14 @@ export function App() {
     setAgentRunStatus("connecting");
 
     try {
-      let selectedReferences = agentPlanSelectedReferencesRef.current.get(plan.id);
-      if (!selectedReferences && agentReferenceSelection.references.length > 0) {
-        selectedReferences = await buildAgentSelectedReferences({
-          references: agentReferenceSelection.references,
-          t
-        });
-      }
       const socket = await ensureAgentSocket();
       clearCanvasAgentPlanNodes();
-      if (selectedReferences) {
-        agentPlanSelectedReferencesRef.current.set(plan.id, selectedReferences);
-      }
       const message = {
         type: action === "execute" ? "execute_plan" : "retry_failed",
         requestId: `agent-plan-action-${crypto.randomUUID()}`,
         runId,
         planId: plan.id,
-        plan,
-        selectedReferences
+        plan
       };
       recordAgentClientMessageTrace(message);
       socket.send(JSON.stringify(message));
@@ -7199,6 +6992,17 @@ export function App() {
       editor.zoomToSelection({ animation: { duration: 220 } });
     }
   }
+
+  const taskProps = {
+    records: generationHistory,
+    sources,
+    onReuse: reuseRecord,
+    onRetry: rerunHistoryRecord,
+    onLocate: locateHistoryRecord,
+    onCancel: cancelGeneration,
+    onCopy: copyHistoryPrompt,
+    onDownload: downloadHistoryRecord
+  };
 
   return (
     <div className="app-root" data-canvas-theme={route !== "home" && route !== "pool" && isCanvasDarkMode ? "dark" : "light"}>
@@ -7387,33 +7191,38 @@ export function App() {
             <Bot className="size-3.5" aria-hidden="true" />
             {t("panelTabAgent")}
           </button>
+          <button
+            aria-selected={panelTab === "tasks"}
+            className={panelTab === "tasks" ? "panel-tab-switcher__button is-active" : "panel-tab-switcher__button"}
+            data-testid="panel-tab-tasks"
+            role="tab"
+            type="button"
+            onClick={() => setPanelTab("tasks")}
+          >
+            <ListChecks size={16} aria-hidden="true" />
+            {t("taskCenterTitle")}
+            {activeGenerationCount > 0 && <span className="tab-task-count">{activeGenerationCount}</span>}
+          </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 px-5 py-2">
-        <label className="min-w-0">
-          <span className="control-label">{locale === "zh-CN" ? "供应商" : "Provider"}</span>
-          <select className="field-control w-full" data-testid="canvas-image-provider"
-            value={selectedImageSource ?? ""} disabled={providerSwitchPending || !canvasProviders}
-            onChange={(event) => void switchCanvasProvider(event.target.value as ProviderSourceId)}>
-            {!selectedImageSource && <option value="">{locale === "zh-CN" ? "未配置" : "Not configured"}</option>}
-            {canvasProviders?.sources.map((source) => (
-              <option key={source.id} value={source.id} disabled={!source.available}>{source.label}</option>
-            ))}
-          </select>
-        </label>
-        <label className="min-w-0">
-          <span className="control-label">{t("providerImageModelTab")}</span>
-          <select className="field-control w-full" data-testid="canvas-image-model" value={imageModel}
-            onChange={(event) => setImageModel(event.target.value)}>
-            <option value="">{locale === "zh-CN" ? "使用供应商默认模型" : "Provider default"}</option>
-            {Array.from(new Set([...providerModels, ...(imageModel ? [imageModel] : [])])).map((model) => (
-              <option key={model} value={model}>{model}</option>
-            ))}
-          </select>
-        </label>
-        </div>
+        {panelTab !== "tasks" && (
+          <ImageTargets
+            config={canvasProviders}
+            primary={panelTab === "agent" ? agentImage : primary}
+            extra={panelTab === "manual" ? extraTargets : undefined}
+            disabled={providerSwitchPending || (panelTab === "agent" && isAgentRunning)}
+            onPrimary={chooseImageTarget}
+            onExtra={setExtraTargets}
+            onManage={() => setIsProviderConfigDialogOpen(true)}
+          />
+        )}
 
-        {panelTab === "manual" ? (
+        {panelTab === "tasks" ? (
+          <div className="ai-panel-body ai-panel-tab-panel flex-1 overflow-y-auto px-5 py-4" data-tab="tasks">
+            {generationError && <p className="mb-2 text-sm text-red-700" role="alert">{generationError}</p>}
+            <TaskCenter {...taskProps} />
+          </div>
+        ) : panelTab === "manual" ? (
         <>
         <div className="ai-panel-body ai-panel-tab-panel ai-panel-tab-panel--body flex-1 space-y-5 overflow-y-auto px-5 py-5" data-tab="manual">
           {saveError ? (
@@ -7498,9 +7307,9 @@ export function App() {
                   <p className="mt-1 text-xs leading-5" data-testid="reference-hint">
                     {referenceSelection.hint}
                   </p>
-                  {referenceSelection.status === "ready" ? (
+                  {referenceSelection.status === "ready" || restoredReferences ? (
                     <div className="reference-preview-list">
-                      {referenceSelection.references.map((reference, index) => (
+                      {referenceSelection.status === "ready" && referenceSelection.references.map((reference, index) => (
                         <div className="reference-preview-card" key={`${reference.sourceUrl}-${index}`}>
                           <span className="reference-preview-card__index">{index + 1}</span>
                           <img
@@ -7510,7 +7319,7 @@ export function App() {
                           />
                           <p className="min-w-0 flex-1 truncate text-xs font-medium" data-testid="reference-name">
                             {reference.name}
-                            <span>{Math.round(reference.width)} x {Math.round(reference.height)}</span>
+                            {reference.width > 0 && <span>{Math.round(reference.width)} x {Math.round(reference.height)}</span>}
                           </p>
                         </div>
                       ))}
@@ -7631,7 +7440,7 @@ export function App() {
 
           <div>
             <span className="control-label">{t("generationCountLabel")}</span>
-            <div className="mt-2 grid grid-cols-3 gap-2">
+            <div className="mt-2 grid grid-cols-4 gap-2">
               {PRIMARY_GENERATION_COUNTS.map((item) => (
                 <button
                   className={item === count ? "segmented-control is-active" : "segmented-control"}
@@ -7642,26 +7451,13 @@ export function App() {
                   {item}
                 </button>
               ))}
+              <select aria-label={t("generationMoreCount")} data-testid="generation-more-count"
+                className="field-control" value={isExtendedCountSelected ? count : ""}
+                onChange={(event) => setCount(Number(event.target.value) as GenerationCount)}>
+                <option value="" disabled>{t("generationMoreCount")}</option>
+                {GENERATION_COUNTS.map((amount) => <option key={amount} value={amount}>{amount}</option>)}
+              </select>
             </div>
-
-            <details className="group mt-2 rounded-md border border-neutral-200 bg-neutral-50">
-              <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-sm font-medium text-neutral-800">
-                <span>{isExtendedCountSelected ? t("generationMoreCountSelected", { count }) : t("generationMoreCount")}</span>
-                <ChevronDown className="size-4 shrink-0 text-neutral-500 transition group-open:rotate-180" aria-hidden="true" />
-              </summary>
-              <div className="grid grid-cols-2 gap-2 border-t border-neutral-200 px-3 py-3">
-                {EXTENDED_GENERATION_COUNTS.map((item) => (
-                  <button
-                    className={item === count ? "segmented-control is-active" : "segmented-control"}
-                    key={item}
-                    type="button"
-                    onClick={() => setCount(item)}
-                  >
-                    {item}
-                  </button>
-                ))}
-              </div>
-            </details>
           </div>
 
           <details className="rounded-md border border-neutral-200 bg-neutral-50">
@@ -7708,153 +7504,7 @@ export function App() {
             </div>
           </details>
 
-          <section className="space-y-3" data-history-expanded={isHistoryExpanded} data-testid="generation-history">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="text-sm font-semibold text-neutral-950">{t("generationHistoryTitle")}</h2>
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-neutral-500">{t("generationHistoryCount", { count: generationHistory.length })}</span>
-                {hasAdditionalHistory ? (
-                  <button
-                    aria-expanded={isHistoryExpanded}
-                    className="history-toggle"
-                    data-testid="history-toggle"
-                    type="button"
-                    onClick={() => setIsHistoryExpanded((expanded) => !expanded)}
-                  >
-                    {isHistoryExpanded ? t("galleryToggleCollapse") : t("generationHistoryExpand", { count: hiddenHistoryCount })}
-                    <ChevronDown className={`size-3.5 transition ${isHistoryExpanded ? "rotate-180" : ""}`} aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            {generationHistory.length === 0 ? (
-              <p className="rounded-md border border-dashed border-neutral-300 px-3 py-4 text-sm text-neutral-500">
-                {t("generationEmptyHistory")}
-              </p>
-            ) : (
-              <div className="history-list">
-                {visibleHistory.map((record) => {
-                  const downloadableAsset = firstDownloadableAsset(record);
-                  const excerpt = promptExcerpt(record.prompt);
-                  const totalOutputs = record.outputs.length || record.count;
-                  const activeTask = activeGenerationsRef.current.get(record.id);
-                  const isRecordRunning = isActiveGenerationRecord(record) && Boolean(activeTask);
-                  const cloudFailedCount = cloudFailureCount(record);
-                  const cloudFailureMessage = firstCloudFailureMessage(record);
-
-                  return (
-                    <article
-                      className="history-item"
-                      data-testid="history-record"
-                      key={record.id}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className={`history-status-pill ${historyStatusStyles[record.status]}`}>
-                            {t("statusLabel", { status: record.status })}
-                          </span>
-                          <span className="truncate text-xs text-neutral-500">{t("modeLabel", { mode: record.mode })}</span>
-                        </div>
-                        <p className="mt-1 truncate text-sm font-medium leading-5 text-neutral-950" title={record.prompt}>
-                          {excerpt}
-                        </p>
-                        <dl className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-xs leading-5 text-neutral-500">
-                          <div className="w-full min-w-0 break-words" data-testid="history-image-model">
-                            <dt className="inline">{t("providerImageModelTab")}: </dt>
-                            <dd className="inline">{record.providerLabel || (locale === "zh-CN" ? "来源未记录" : "Unknown provider")} · {record.model || t("imageModelUnknown")}</dd>
-                          </div>
-                          <div className="inline-flex items-center gap-1">
-                            <dt className="sr-only">{t("generationHistorySize")}</dt>
-                            <dd>
-                              {record.size.width} x {record.size.height}
-                            </dd>
-                          </div>
-                          <div className="inline-flex items-center gap-1">
-                            <dt className="sr-only">{t("generationHistoryOutputCount")}</dt>
-                            <dd>
-                              {t("generationImageOutputCount", { successful: successfulOutputCount(record), total: totalOutputs })}
-                            </dd>
-                          </div>
-                          <div className="inline-flex items-center gap-1">
-                            <dt className="sr-only">{t("generationHistoryCreatedAt")}</dt>
-                            <dd>{formatCreatedTime(record.createdAt, formatDateTime)}</dd>
-                          </div>
-                          {cloudFailedCount > 0 ? (
-                            <div className="inline-flex items-center gap-1 text-amber-700" title={cloudFailureMessage}>
-                              <dt className="sr-only">{t("generationHistoryCloudBackup")}</dt>
-                              <dd className="inline-flex items-center gap-1">
-                                <Cloud className="size-3" aria-hidden="true" />
-                                {t("generationCloudFailed", { count: cloudFailedCount })}
-                              </dd>
-                            </div>
-                          ) : null}
-                        </dl>
-                      </div>
-
-                      <div className="history-actions">
-                        <button
-                          aria-label={t("generationHistoryCopyPrompt", { excerpt })}
-                          className="history-icon-action"
-                          type="button"
-                          data-testid="history-copy-prompt"
-                          title={t("galleryPromptLabel")}
-                          onClick={() => void copyHistoryPrompt(record)}
-                        >
-                          <Copy className="size-4" aria-hidden="true" />
-                        </button>
-                        <button
-                          aria-label={t("generationHistoryLocate", { excerpt })}
-                          className="history-icon-action"
-                          type="button"
-                          data-testid="history-locate"
-                          title={t("historyLocate")}
-                          onClick={() => locateHistoryRecord(record)}
-                        >
-                          <MapPin className="size-4" aria-hidden="true" />
-                        </button>
-                        <button
-                          aria-label={t("generationHistoryRerun", { excerpt })}
-                          className="history-icon-action"
-                          type="button"
-                          data-testid="history-rerun"
-                          disabled={isRecordRunning}
-                          title={isRecordRunning ? t("generationRerunRunning") : t("historyRerun")}
-                          onClick={() => void rerunHistoryRecord(record)}
-                        >
-                          <RotateCcw className="size-4" aria-hidden="true" />
-                        </button>
-                        {activeTask && isActiveGenerationRecord(record) ? (
-                          <button
-                            aria-label={t("historyCancelTask", { excerpt })}
-                            className="history-icon-action"
-                            type="button"
-                            data-testid="history-cancel"
-                            title={t("commonCancel")}
-                            onClick={() => void cancelGeneration(activeTask.requestId)}
-                          >
-                            <XCircle className="size-4" aria-hidden="true" />
-                          </button>
-                        ) : (
-                          <button
-                            aria-label={t("generationHistoryDownload", { excerpt })}
-                            className="history-icon-action"
-                            type="button"
-                            data-testid="history-download"
-                            disabled={!downloadableAsset}
-                            title={downloadableAsset ? t("commonDownload") : t("generationHistoryNoDownload")}
-                            onClick={() => downloadHistoryRecord(record)}
-                          >
-                            <Download className="size-4" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+          <TaskCenter {...taskProps} compact />
         </div>
 
         <div className="ai-panel-actions ai-panel-tab-panel ai-panel-tab-panel--actions grid grid-cols-1 gap-3 border-t border-neutral-200 bg-white px-5 py-4" data-tab="manual">
@@ -7883,7 +7533,9 @@ export function App() {
             ) : (
               <Square className="size-4" aria-hidden="true" />
             )}
-            {generationMode === "reference" ? t("generationStartReference") : t("generationStartText")}
+            {extraTargets.length
+              ? t("compareCount", { targets: extraTargets.length + 1, total: count * (extraTargets.length + 1) })
+              : generationMode === "reference" ? t("generationStartReference") : t("generationStartText")}
           </button>
         </div>
         </>
@@ -7896,29 +7548,34 @@ export function App() {
             </p>
           ) : null}
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="agent-compact-field">
-              <span className="control-label">{t("generationCountLabel")}</span>
+          <div className="agent-mode-row">
+            <div className="agent-modes" role="group" aria-label={t("agentWorkingMode")}>
+              {[false, true].map((keep) => (
+                <button type="button" key={String(keep)} disabled={isAgentRunning}
+                  className={preserveAgentPrompt === keep ? "segmented-control is-active" : "segmented-control"}
+                  aria-pressed={preserveAgentPrompt === keep} onClick={() => setPreserveAgentPrompt(keep)}>
+                  {t(keep ? "agentKeepPrompt" : "agentPlanning")}
+                </button>
+              ))}
+            </div>
+            <label className="agent-count">
+              {t("generationCountLabel")}
               <select className="field-control" data-testid="agent-count" value={agentCount} disabled={isAgentRunning}
-                onChange={(event) => setAgentCount(Number(event.target.value) as GenerationCount)}>
-                {Array.from({ length: 16 }, (_, index) => index + 1).map((value) => (
+                onChange={(event) => setAgentCount(Number(event.target.value))}>
+                {GENERATION_COUNTS.map((value) => (
                   <option key={value} value={value}>{value}</option>
                 ))}
               </select>
-            </label>
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={preserveAgentPrompt} disabled={isAgentRunning}
-                onChange={(event) => setPreserveAgentPrompt(event.target.checked)} />
-              <span>{locale === "zh-CN" ? "保留原提示词" : "Keep original prompt"}</span>
             </label>
           </div>
 
           <div className="agent-chat-head" data-testid="agent-config-state" data-configured={isAgentConfigured}>
             <button
               className="agent-model-pill"
+              title={isAgentConfigured ? [t("agentChatModel"), agentConfig?.model, chatHost, t(agentConfig?.supportsVision ? "agentVisionMode" : "agentTextOnlyMode")].join(" · ") : t("agentOpenModelConfig")}
               data-configured={isAgentConfigured}
               type="button"
-              onClick={() => setIsProviderConfigDialogOpen(true)}
+              onClick={() => { setConfigTab("agent"); setIsProviderConfigDialogOpen(true); }}
             >
               <span className="agent-model-pill__icon" data-state={isAgentConfigured ? "ready" : "missing"}>
                 {isAgentConfigLoading ? (
@@ -7934,10 +7591,12 @@ export function App() {
                   {isAgentConfigLoading
                     ? t("agentConfigLoading")
                     : isAgentConfigured
-                      ? t(agentConfig?.supportsVision ? "agentVisionMode" : "agentTextOnlyMode")
+                      ? t("agentChatModel") + " · " + t("agentConfigReadyCopy", { model: agentConfig?.model ?? "" })
                       : t("agentConfigMissingTitle")}
                 </strong>
-                <span>{agentConfigError || (isAgentConfigured ? t("agentConfigReadyCopy", { model: agentConfig?.model ?? "" }) : t("agentOpenModelConfig"))}</span>
+                <span>{agentConfigError || (isAgentConfigured
+                  ? [chatHost, t(agentConfig?.supportsVision ? "agentVisionMode" : "agentTextOnlyMode")].filter(Boolean).join(" · ")
+                  : t("agentOpenModelConfig"))}</span>
               </span>
             </button>
             <div className="agent-chat-head__actions">
@@ -8013,8 +7672,20 @@ export function App() {
             {agentMessages.length === 0 ? (
               <div className="agent-empty-state">
                 <Bot className="size-5" aria-hidden="true" />
-                <p>{t("agentEmptyTitle")}</p>
-                <span>{t("agentEmptyCopy")}</span>
+                <p>{t("agentPlanning")}</p>
+                <div className="agent-starters">
+                  {agentStarters.map(([label, promptKey, amount]) => (
+                    <button key={label} type="button" className="secondary-action" disabled={isAgentRunning ||
+                      (label === "agentSceneVariation" && !agentReferenceCount)}
+                      onClick={() => {
+                        setPreserveAgentPrompt(false);
+                        setAgentCount(amount);
+                        const prefix = agentStarters.map(([, key]) => t(key)).find((text) => agentInput.startsWith(text));
+                        setAgentInput(t(promptKey) + agentInput.slice(prefix?.length ?? 0));
+                        document.querySelector<HTMLTextAreaElement>(".agent-input")?.focus();
+                      }}>{t(label)}</button>
+                  ))}
+                </div>
               </div>
             ) : (
               agentMessages.map((message) => {
@@ -8085,6 +7756,8 @@ export function App() {
                     ) : null}
                     {message.plan ? (
                       <AgentPlanCard
+                        sources={sources}
+                        target={{ providerSourceId: agentImage.providerSourceId, model: agentImageModel }}
                         isAgentConfigured={isAgentConfigured}
                         isAgentRunning={isAgentRunning}
                         plan={message.plan}
@@ -8412,7 +8085,7 @@ export function App() {
                 className="agent-input"
                 data-testid="agent-message-input"
                 disabled={isAgentRunning}
-                placeholder={isAgentConfigured ? t("agentInputPlaceholder") : t("agentConfigMissingInputPlaceholder")}
+                placeholder={isAgentConfigured ? t(preserveAgentPrompt ? "agentDirectPlaceholder" : "agentInputPlaceholder") : t("agentConfigMissingInputPlaceholder")}
                 rows={2}
                 value={agentInput}
                 onChange={(event) => setAgentInput(event.target.value)}
@@ -8840,12 +8513,21 @@ export function App() {
       </main>
       {isProviderConfigDialogOpen ? (
         <ProviderConfigDialog
+          initialTab={configTab}
           isAuthLoading={isAuthLoading}
           isCodexStarting={codexLoginStatus === "starting"}
           onClose={closeProviderConfigDialog}
           onLogoutCodex={logoutCodexSession}
           onRefreshAgentConfig={loadAgentConfig}
-          onRefreshAuthStatus={loadAuthStatus}
+          onProviderSaved={(saved) => {
+            const next = saved.activeSource?.id;
+            const nextModel = saved.sources.find((source) => source.id === next)?.details.model;
+            if (next !== activeSource || nextModel !== sources.find((source) => source.id === activeSource)?.details.model) {
+              setManualTarget(undefined);
+            }
+            setCanvasProviders(saved);
+            void loadAuthStatus(undefined, saved);
+          }}
           onStartCodexLogin={startCodexLogin}
         />
       ) : null}
@@ -8874,7 +8556,7 @@ export function App() {
             </main>
           }
         >
-          <LazyGalleryPage onDeleted={removeGalleryOutputFromHistory} onReuse={reuseGalleryImage} />
+          <LazyGalleryPage onDeleted={(id) => removeGalleryOutputs(new Set([id]))} onReuse={reuseGalleryImage} />
         </Suspense>
       ) : null}
     </div>

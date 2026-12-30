@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { getGenerationQueue, queueShutdown, setGenerationQueue } from "../../domain/generation/generation-queue.js";
 import {
   cancelGenerationTask,
   initializeGenerationTaskManager,
@@ -13,6 +14,24 @@ import { parseEditPayload, parseGeneratePayload } from "../http/validation.js";
 
 export function registerImageRoutes(app: Hono): void {
   initializeGenerationTaskManager();
+
+  app.use("/api/images/*", async (c, next) => {
+    if (queueShutdown.aborted) return providerErrorJson(c, queueShutdown.reason);
+    await next();
+  });
+
+  app.get("/api/generation-queue", (c) => c.json(getGenerationQueue()));
+
+  app.put("/api/generation-queue", async (c) => {
+    const payload = await readJson(c.req.raw);
+    if (!payload.ok) return c.json(payload.error, 400);
+    const body = payload.value;
+    const concurrency = body && typeof body === "object" && "concurrency" in body ? body.concurrency : undefined;
+    if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
+      return c.json(errorResponse("invalid_request", "Concurrency must be an integer from 1 to 4."), 400);
+    }
+    return c.json(setGenerationQueue(concurrency));
+  });
 
   app.post("/api/images/generate", async (c) => {
     const payload = await readJson(c.req.raw);
@@ -42,7 +61,13 @@ export function registerImageRoutes(app: Hono): void {
       return c.json(payload.error, 400);
     }
 
-    const parsed = parseEditPayload(payload.value);
+    const base = parseGeneratePayload(payload.value);
+    if (!base.ok) return c.json(base.error, 400);
+    if (base.value.clientRequestId) {
+      const record = readGenerationTaskRecord(base.value.clientRequestId);
+      if (record) return c.json({ record });
+    }
+    const parsed = await parseEditPayload(payload.value, base);
     if (!parsed.ok) {
       return c.json(parsed.error, 400);
     }

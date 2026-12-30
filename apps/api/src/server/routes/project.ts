@@ -2,6 +2,7 @@ import type { Hono } from "hono";
 import {
   getProjectState,
   ProjectSnapshotOverwriteRejectedError,
+  ProjectConflictError,
   ProjectStoreUnavailableError,
   saveProjectSnapshot
 } from "../../domain/project/project-store.js";
@@ -44,8 +45,16 @@ export function registerProjectRoutes(app: Hono): void {
     }
 
     try {
-      return c.json(saveProjectSnapshot(parsed.value));
+      const input = { ...parsed.value, expectedVersion: c.req.header("X-Project-Version") };
+      if (c.req.header("Prefer") === "return=minimal") {
+        c.header("X-Project-Version", saveProjectSnapshot(input, true));
+        return c.body(null, 204);
+      }
+      return c.json(saveProjectSnapshot(input));
     } catch (error) {
+      if (error instanceof ProjectConflictError) {
+        return c.json(errorResponse("project_conflict", "The canvas changed in another window."), 412);
+      }
       if (error instanceof ProjectSnapshotOverwriteRejectedError) {
         return c.json(
           errorResponse(

@@ -15,14 +15,9 @@
     max-height: calc(100dvh - 2rem);
   }
 
-  .provider-overview-card,
   .provider-workspace,
   .provider-workspace--agent {
     grid-template-columns: 1fr;
-  }
-
-  .provider-overview-metrics {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
@@ -277,10 +272,7 @@
   }
 
   .provider-config-tabs,
-  .provider-overview-card,
-  .provider-config-priority,
   .provider-detail-card,
-  .provider-source-catalog,
   .provider-source-mini {
     border-radius: 8px;
   }
@@ -291,49 +283,10 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .provider-overview-card {
-    padding: 1rem;
-  }
-
-  .provider-overview-card__headline h3 {
-    font-size: 1.4rem;
-  }
-
-  .provider-overview-metrics {
-    grid-template-columns: 1fr;
-  }
-
-  .provider-priority-item {
-    min-height: 3.7rem;
-    grid-template-columns: auto auto minmax(0, 1fr) auto auto;
-    align-items: center;
-  }
-
-  .provider-priority-item__icon {
-    display: none;
-  }
-
-  .provider-priority-item__buttons {
-    grid-column: auto;
-    justify-self: end;
-  }
-
-  .provider-priority-item__drag,
-  .provider-icon-button {
-    width: 1.9rem;
-    height: 1.9rem;
-  }
-
-  .provider-section-heading,
   .provider-detail-card__header {
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .provider-section-heading {
-    grid-template-columns: 1fr;
-  }
-
-  .provider-section-heading > span,
   .provider-source-status {
     justify-self: start;
   }
@@ -353,18 +306,6 @@
   .provider-mini-row {
     grid-template-columns: 1fr;
     gap: 0.24rem;
-  }
-
-  .provider-source-catalog .provider-source-mini__action {
-    padding-left: 0;
-  }
-
-  .provider-source-catalog__summary {
-    padding: 1rem;
-  }
-
-  .provider-source-catalog__body {
-    padding: 0 1rem 1rem;
   }
 }
 
@@ -409,28 +350,6 @@
 
   .provider-config-dialog__header h2 {
     font-size: 1.22rem;
-  }
-
-  .provider-priority-item {
-    grid-template-columns: auto minmax(0, 1fr) auto auto;
-    gap: 0.5rem;
-  }
-
-  .provider-priority-item__rank {
-    display: none;
-  }
-
-  .provider-priority-item__badge {
-    width: 0.68rem;
-    height: 0.68rem;
-    justify-self: center;
-    overflow: hidden;
-    padding: 0;
-    font-size: 0;
-  }
-
-  .provider-priority-item__buttons {
-    grid-column: auto;
   }
 
   .agent-plan-card__review-nodes {

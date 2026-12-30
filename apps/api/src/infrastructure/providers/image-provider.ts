@@ -51,12 +51,24 @@ export interface ImageProvider {
 export type ProviderErrorCode = "missing_api_key" | "missing_provider" | "unsupported_provider_behavior" | "upstream_failure";
 
 export class ProviderError extends Error {
+  readonly retryAt?: number;
+
   constructor(
     readonly code: ProviderErrorCode,
     message: string,
-    readonly status: number
+    readonly status: number,
+    headers?: Headers
   ) {
     super(message);
+    const value = status === 429 && headers?.get("retry-after")?.trim();
+    if (!value) return;
+
+    const now = Date.now();
+    const seconds = /^\d+$/u.test(value);
+    const date = new Date(seconds ? now + Number(value) * 1000 : value);
+    if (date.getTime() >= now && (seconds || date.toUTCString() === value)) {
+      this.retryAt = date.getTime();
+    }
   }
 }
 
@@ -143,7 +155,8 @@ class OpenAIImageProvider implements ImageProvider {
     this.isAzureEndpoint = isAzureOpenAIEndpoint(config.baseURL);
     this.client = new OpenAI({
       apiKey: config.apiKey,
-      baseURL: config.baseURL,
+      // An undefined SDK baseURL inherits OPENAI_BASE_URL, even for a different local key.
+      baseURL: config.baseURL || "https://api.openai.com/v1",
       ...(this.isAzureEndpoint
         ? {
             defaultHeaders: { Authorization: null, "api-key": config.apiKey },
@@ -212,7 +225,8 @@ class OpenAIImageProvider implements ImageProvider {
       throw new ProviderError(
         "upstream_failure",
         providerResponseErrorMessage(responseText) || `Azure OpenAI 图像服务请求失败（HTTP ${response.status}）。`,
-        providerHttpStatus(response.status)
+        providerHttpStatus(response.status),
+        response.headers
       );
     }
 
@@ -335,7 +349,7 @@ function toProviderError(error: unknown): Error {
   }
 
   if (error instanceof APIError) {
-    return new ProviderError("upstream_failure", error.message || "OpenAI 图像服务请求失败。", providerHttpStatus(error.status));
+    return new ProviderError("upstream_failure", error.message || "OpenAI 图像服务请求失败。", providerHttpStatus(error.status), error.headers);
   }
 
   if (error instanceof Error && error.message) {

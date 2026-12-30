@@ -2,6 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "outDir": "dist",
+    "lib": ["ES2024", "DOM"],
     "rootDir": "src",
     "declaration": true,
     "declarationMap": true,

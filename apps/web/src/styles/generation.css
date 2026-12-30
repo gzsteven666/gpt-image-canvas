@@ -476,9 +476,15 @@
   line-height: 1.35;
 }
 
-.canvas-image-open-button {
+.canvas-image-tools {
   position: absolute;
   z-index: 80;
+  display: grid;
+  gap: 6px;
+  pointer-events: auto;
+}
+
+.canvas-image-open-button {
   display: grid;
   width: 2rem;
   height: 2rem;
@@ -571,13 +577,6 @@
 .history-icon-action,
 .gallery-icon-action {
   touch-action: manipulation;
-}
-
-.history-item {
-  border-color: var(--line);
-  border-radius: 7px;
-  background: #fffdf8;
-  box-shadow: 0 8px 20px rgb(51 36 24 / 0.06);
 }
 
 .history-status-pill {

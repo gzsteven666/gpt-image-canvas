@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
-import { getProviderConfig, saveProviderConfig, getEnvironmentOpenAIImageProviderConfig, getLocalOpenAIImageProviderConfig } from "../../domain/providers/provider-config.js";
+import { isImageModel } from "../../domain/contracts.js";
+import { getProviderConfig, saveProviderConfig, getSourceConfig, isProviderSourceId } from "../../domain/providers/provider-config.js";
 import { errorResponse, errorToMessage } from "../http/errors.js";
 import { readJson } from "../http/json.js";
 import { parseProviderConfigPayload } from "../http/validation.js";
@@ -10,16 +11,15 @@ export function registerProviderConfigRoutes(app: Hono): void {
 
   app.get("/api/provider-config/:sourceId/models", async (c) => {
     const sourceId = c.req.param("sourceId");
-    if (!["env-openai", "local-openai", "codex"].includes(sourceId)) {
+    if (!isProviderSourceId(sourceId)) {
       return c.json(errorResponse("invalid_provider", "Unknown image provider."), 400);
     }
-    const config = sourceId === "env-openai" ? getEnvironmentOpenAIImageProviderConfig()
-      : sourceId === "local-openai" ? getLocalOpenAIImageProviderConfig() : undefined;
+    const config = getSourceConfig(sourceId);
     if (!config) return c.json({ models: [], discovered: false });
     const models = new Set([config.model]);
     if (sourceId === "env-openai") {
       for (const model of (process.env.OPENAI_IMAGE_MODELS ?? "").split(",").map((value) => value.trim()).filter(Boolean)) {
-        models.add(model);
+        if (isImageModel(model)) models.add(model);
       }
     }
     try {
@@ -33,7 +33,7 @@ export function registerProviderConfigRoutes(app: Hono): void {
       if (!response.ok) throw new Error("Model discovery unavailable");
       const body = await response.json() as { data?: { id?: unknown }[] };
       for (const item of Array.isArray(body.data) ? body.data : []) {
-        if (typeof item.id === "string" && /^(gpt-image-|dall-e-)/i.test(item.id)) models.add(item.id);
+        if (isImageModel(item?.id) && /^(gpt-image-|dall-e-)/i.test(item.id)) models.add(item.id);
       }
       return c.json({ models: [...models], discovered: true });
     } catch {

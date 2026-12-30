@@ -351,12 +351,22 @@ async function smokeAgentConfig(app: RequestApp): Promise<void> {
   expect(savedSecret.hasSecret === true, "saved key is masked");
   expect(!JSON.stringify(saved.body).includes("sk-test-agent-secret"), "saved readback does not expose API key");
 
+  for (const apiKey of [undefined, ""]) {
+    for (const baseUrl of ["", "http://agent.example.test/v1", "https://agent-2.example.test/v1", "https://agent.example.test/v2"]) {
+      const changed = await requestJson(app, "/api/agent-config", {
+        method: "PUT",
+        body: { baseUrl, apiKey, preserveApiKey: true, model: "gpt-4.1", timeoutMs: 12345, supportsVision: false }
+      });
+      expect(changed.response.status === 400, "a changed Agent endpoint cannot inherit a stored key");
+    }
+  }
+
   const preserved = await requestJson(app, "/api/agent-config", {
     method: "PUT",
     body: {
       apiKey: "",
       preserveApiKey: true,
-      baseUrl: "  https://agent-2.example.test/v1  ",
+      baseUrl: "  https://agent.example.test/v1  ",
       model: "  gpt-4.1  ",
       timeoutMs: 23456,
       supportsVision: false
@@ -367,7 +377,7 @@ async function smokeAgentConfig(app: RequestApp): Promise<void> {
   const preservedSecret = expectSecretView(preserved.body.apiKey, "preserved config API key");
   expect(preservedSecret.hasSecret === true, "preserved config keeps API key");
   expect(preservedSecret.value === savedSecret.value, "preserved config keeps same masked key");
-  expect(preserved.body.baseUrl === "https://agent-2.example.test/v1", "preserved save updates base URL");
+  expect(preserved.body.baseUrl === "https://agent.example.test/v1", "preserved save keeps the same endpoint");
   expect(preserved.body.model === "gpt-4.1", "preserved save updates model");
   expect(preserved.body.supportsVision === false, "preserved save updates supportsVision");
 }

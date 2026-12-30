@@ -2,6 +2,10 @@ import { eq } from "drizzle-orm";
 import {
   IMAGE_MODEL,
   PROVIDER_SOURCE_IDS,
+  MAX_CUSTOM_PROVIDERS,
+  isCustomId,
+  isProviderSourceId,
+  type CustomProviderId,
   type CodexAuthSessionView,
   type LocalOpenAIProviderConfigView,
   type MaskedSecret,
@@ -54,39 +58,44 @@ export function getProviderConfig(): ProviderConfigResponse {
 }
 
 export function saveProviderConfig(input: SaveProviderConfigRequest): ProviderConfigResponse {
-  if (!isProviderSourceOrder(input.sourceOrder)) {
-    throw new Error("Provider source order is invalid.");
+  if (!isProviderSourceOrder(input.sourceOrder)) throw new Error("Invalid provider order.");
+  const now = new Date().toISOString();
+  const changes = input.customProviders ?? [];
+  const removed = new Set(input.removedProviderIds);
+  const additions = new Map(changes.map((item) => [item.id, item]));
+  if (additions.size !== changes.length || [...removed].some((id) => !isCustomId(id) || input.sourceOrder.includes(id)) ||
+      changes.some(({ id }) => !isCustomId(id) || !input.sourceOrder.includes(id))) {
+    throw new Error("Conflicting provider changes.");
   }
 
-  const now = new Date().toISOString();
-  const existing = getProviderConfigRow();
-  const local = resolveLocalConfigForSave(input.localOpenAI, existing);
-  const row: ProviderConfigRow = {
-    id: ACTIVE_PROVIDER_CONFIG_ID,
-    sourceOrderJson: JSON.stringify(input.sourceOrder),
-    localApiKey: local.localApiKey,
-    localBaseUrl: local.localBaseUrl,
-    localModel: local.localModel,
-    localTimeoutMs: local.localTimeoutMs,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now
-  };
+  db.transaction((tx) => {
+    const rows = new Map(tx.select().from(providerConfigs).all().map((row) => [row.id, row]));
+    const order = [...input.sourceOrder];
+    for (const id of rows.keys()) {
+      if (isCustomId(id) && !order.includes(id) && !removed.has(id)) order.push(id);
+    }
+    if (!isProviderSourceOrder(order)) throw new Error("Too many providers.");
+    for (const id of removed) tx.delete(providerConfigs).where(eq(providerConfigs.id, id)).run();
 
-  db.insert(providerConfigs)
-    .values(row)
-    .onConflictDoUpdate({
-      target: providerConfigs.id,
-      set: {
-        sourceOrderJson: row.sourceOrderJson,
-        localApiKey: row.localApiKey,
-        localBaseUrl: row.localBaseUrl,
-        localModel: row.localModel,
-        localTimeoutMs: row.localTimeoutMs,
-        updatedAt: row.updatedAt
+    for (const source of ["local-openai" as const, ...order.filter(isCustomId)]) {
+      const named = source !== "local-openai";
+      const id = named ? source : ACTIVE_PROVIDER_CONFIG_ID;
+      const previous = rows.get(id);
+      const change = named ? additions.get(source) : undefined;
+      if (named && !change) {
+        if (!previous) throw new Error("Unknown provider. Refresh the provider list.");
+        continue;
       }
-    })
-    .run();
-
+      const values = {
+        label: change?.label.trim() ?? null,
+        sourceOrderJson: named ? "[]" : JSON.stringify(order),
+        ...resolveLocalConfigForSave(change ?? input.localOpenAI, previous),
+        updatedAt: now
+      };
+      tx.insert(providerConfigs).values({ id, ...values, createdAt: previous?.createdAt ?? now })
+        .onConflictDoUpdate({ target: providerConfigs.id, set: values }).run();
+    }
+  });
   return getProviderConfig();
 }
 
@@ -94,7 +103,7 @@ export function getProviderSourceOrder(): ProviderSourceId[] {
   return readSavedSourceOrder(getProviderConfigRow()?.sourceOrderJson);
 }
 
-export function getEnvironmentOpenAIImageProviderConfig(): OpenAIImageProviderConfig | undefined {
+function getEnvironmentOpenAIImageProviderConfig(): OpenAIImageProviderConfig | undefined {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) {
     return undefined;
@@ -110,8 +119,13 @@ export function getEnvironmentOpenAIImageProviderConfig(): OpenAIImageProviderCo
   };
 }
 
-export function getLocalOpenAIImageProviderConfig(): OpenAIImageProviderConfig | undefined {
-  const row = getProviderConfigRow();
+export function getSourceConfig(id: ProviderSourceId): OpenAIImageProviderConfig | undefined {
+  if (id === "env-openai") return getEnvironmentOpenAIImageProviderConfig();
+  if (id === "local-openai" || isCustomId(id)) return getLocalOpenAIImageProviderConfig(id);
+}
+
+export function getLocalOpenAIImageProviderConfig(id: "local-openai" | CustomProviderId = "local-openai"): OpenAIImageProviderConfig | undefined {
+  const row = getProviderConfigRow(id === "local-openai" ? ACTIVE_PROVIDER_CONFIG_ID : id);
   const apiKey = trimToUndefined(row?.localApiKey);
   if (!apiKey) {
     return undefined;
@@ -129,17 +143,24 @@ export function isProviderSourceOrder(value: unknown): value is ProviderSourceId
   return parseProviderSourceOrder(value) !== undefined;
 }
 
-export function isProviderSourceId(value: unknown): value is ProviderSourceId {
-  return typeof value === "string" && (PROVIDER_SOURCE_IDS as readonly string[]).includes(value);
+export { isProviderSourceId, isCustomId };
+
+function getProviderConfigRow(id = ACTIVE_PROVIDER_CONFIG_ID): ProviderConfigRow | undefined {
+  return db.select().from(providerConfigs).where(eq(providerConfigs.id, id)).get();
 }
 
-function getProviderConfigRow(): ProviderConfigRow | undefined {
-  return db.select().from(providerConfigs).where(eq(providerConfigs.id, ACTIVE_PROVIDER_CONFIG_ID)).get();
+function localSource(id: "local-openai" | CustomProviderId, row?: ProviderConfigRow): ProviderSourceView {
+  const { apiKey, ...details } = localOpenAIConfigView(row);
+  return {
+    id, kind: "local", label: row?.label ?? providerDisplayName(id, details.baseUrl),
+    available: apiKey.hasSecret, status: apiKey.hasSecret ? "available" : "missing_api_key", details, secret: apiKey
+  };
 }
 
 function providerSources(row: ProviderConfigRow | undefined): ProviderSourceView[] {
   const envConfig = getEnvironmentOpenAIImageProviderConfig();
-  const localConfig = getLocalOpenAIImageProviderConfig();
+  const named = db.select().from(providerConfigs).all().flatMap((item) =>
+    isCustomId(item.id) ? [localSource(item.id, item)] : []);
   const codex = codexSessionView(getCodexTokenRow());
 
   return [
@@ -156,19 +177,8 @@ function providerSources(row: ProviderConfigRow | undefined): ProviderSourceView
       },
       secret: maskedSecret(process.env.OPENAI_API_KEY)
     },
-    {
-      id: "local-openai",
-      kind: "local",
-      label: providerDisplayName("local-openai", localConfig?.baseURL),
-      available: Boolean(localConfig),
-      status: localConfig ? "available" : "missing_api_key",
-      details: {
-        baseUrl: row?.localBaseUrl ?? "",
-        model: trimToUndefined(row?.localModel) ?? IMAGE_MODEL,
-        timeoutMs: validTimeoutMs(row?.localTimeoutMs) ?? DEFAULT_OPENAI_IMAGE_TIMEOUT_MS
-      },
-      secret: maskedSecret(row?.localApiKey)
-    },
+    localSource("local-openai", row),
+    ...named,
     {
       id: "codex",
       kind: "codex",
@@ -226,9 +236,14 @@ function resolveLocalConfigForSave(
     };
   }
 
+  const localBaseUrl = Object.hasOwn(input, "baseUrl") ? trimToNull(input.baseUrl) : (existing?.localBaseUrl ?? null);
+  const localApiKey = resolveLocalApiKey(input, existing);
+  if (existing?.localApiKey && localApiKey && !input.apiKey?.trim() && localBaseUrl !== existing.localBaseUrl) {
+    throw new Error("Enter the API key again when changing the base URL.");
+  }
   return {
-    localApiKey: resolveLocalApiKey(input, existing),
-    localBaseUrl: Object.hasOwn(input, "baseUrl") ? trimToNull(input.baseUrl) : (existing?.localBaseUrl ?? null),
+    localApiKey,
+    localBaseUrl,
     localModel: Object.hasOwn(input, "model") ? trimToNull(input.model) : (existing?.localModel ?? null),
     localTimeoutMs: Object.hasOwn(input, "timeoutMs")
       ? requiredPositiveInteger(input.timeoutMs, "Custom OpenAI timeout")
@@ -274,7 +289,7 @@ function readSavedSourceOrder(value: string | undefined): ProviderSourceId[] {
 }
 
 function parseProviderSourceOrder(value: unknown): ProviderSourceId[] | undefined {
-  if (!Array.isArray(value) || value.length !== PROVIDER_SOURCE_IDS.length) {
+  if (!Array.isArray(value) || value.length > PROVIDER_SOURCE_IDS.length + MAX_CUSTOM_PROVIDERS) {
     return undefined;
   }
 
@@ -283,7 +298,7 @@ function parseProviderSourceOrder(value: unknown): ProviderSourceId[] | undefine
   }
 
   const unique = new Set(value);
-  if (unique.size !== PROVIDER_SOURCE_IDS.length) {
+  if (unique.size !== value.length) {
     return undefined;
   }
 
@@ -348,6 +363,7 @@ function isDefined<T>(value: T | undefined): value is T {
 
 export function providerDisplayName(sourceId: string, baseURL?: string): string {
   if (sourceId === "codex") return "Codex";
+  if (isCustomId(sourceId)) return getProviderConfigRow(sourceId)?.label ?? "OpenAI (custom)";
   if (baseURL) {
     try {
       const url = new URL(baseURL);

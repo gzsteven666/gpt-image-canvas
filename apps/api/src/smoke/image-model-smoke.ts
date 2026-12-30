@@ -42,7 +42,7 @@ try {
       assert.equal(sent.model, model);
       assert.equal(sent.quality, quality);
       assert.equal(requests.at(-1)!.url, "/v1/images/generations");
-      const edit = parseEditPayload({ ...payload, referenceImages: [{ dataUrl: `data:image/png;base64,${png}` }] });
+      const edit = await parseEditPayload({ ...payload, referenceImages: [{ dataUrl: `data:image/png;base64,${png}` }] });
       assert(edit.ok);
       const edited = await runReferenceImageGeneration(edit.value, provider);
       assert.equal(edited.record.status, "succeeded");

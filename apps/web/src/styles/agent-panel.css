@@ -159,7 +159,7 @@
 .agent-empty-state {
   display: flex;
   width: 100%;
-  min-height: 0;
+  min-height: min-content;
   align-self: stretch;
   align-items: center;
   justify-content: center;
@@ -169,9 +169,35 @@
   border: 0;
   background: transparent;
   color: var(--muted-ink);
-  padding: 1.5rem 1rem;
+  padding: 1rem 0.25rem;
   text-align: center;
 }
+
+.agent-mode-row, .agent-count, .agent-starters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-modes {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  grid-template-columns: 1fr 1fr;
+}
+
+.agent-modes button, .agent-count .field-control {
+  min-height: 36px;
+  height: auto;
+  padding-block: 6px;
+}
+
+.agent-count .field-control { width: 66px; }
+.agent-starters { flex-wrap: wrap; justify-content: center; }
+.agent-starters button { padding: 7px 10px; min-height: 34px; }
+.agent-plan-card__summary { overflow-wrap: anywhere; }
 
 .agent-empty-state p {
   margin: 0.1rem 0 0;
@@ -743,14 +769,14 @@
 }
 
 .agent-model-pill__copy strong {
-  font-size: 0.72rem;
+  font-size: 0.81rem;
   font-weight: 900;
   line-height: 1.15;
 }
 
 .agent-model-pill__copy span {
   color: var(--muted-ink);
-  font-size: 0.63rem;
+  font-size: 0.75rem;
   font-weight: 700;
   line-height: 1.2;
 }

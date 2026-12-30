@@ -71,7 +71,7 @@
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--panel-tab-gap);
   border-bottom: 1px solid var(--line);
   background: #f7efe4;
@@ -85,7 +85,7 @@
   top: var(--panel-tab-pad-y);
   bottom: var(--panel-tab-pad-y);
   left: var(--panel-tab-pad-x);
-  width: calc((100% - (var(--panel-tab-pad-x) * 2) - var(--panel-tab-gap)) / 2);
+  width: calc((100% - (var(--panel-tab-pad-x) * 2) - var(--panel-tab-gap) * 2) / 3);
   border: 1px solid var(--accent-dark);
   border-radius: 7px;
   background: #fffdf8;
@@ -97,6 +97,15 @@
 
 .panel-tab-switcher[data-active-tab="agent"]::before {
   transform: translateX(calc(100% + var(--panel-tab-gap)));
+}
+
+.panel-tab-switcher[data-active-tab="tasks"]::before {
+  transform: translateX(calc(200% + var(--panel-tab-gap) * 2));
+}
+
+.tab-task-count {
+  color: var(--teal-dark, #0f766e);
+  font-variant-numeric: tabular-nums;
 }
 
 .panel-tab-switcher__button {
@@ -116,7 +125,7 @@
   font-size: 0.82rem;
   font-weight: 800;
   line-height: 1;
-  padding: 0 0.75rem;
+  padding: 0 0.2rem;
   transition:
     border-color var(--motion-duration-control) var(--motion-ease-standard),
     background-color var(--motion-duration-control) var(--motion-ease-standard),

@@ -82,7 +82,7 @@ export type StylePresetId = (typeof STYLE_PRESETS)[number]["id"];
 
 export const IMAGE_QUALITIES: ImageQuality[] = ["auto", "low", "medium", "high", "xhigh", "max"];
 export const OUTPUT_FORMATS: OutputFormat[] = ["png", "jpeg", "webp"];
-export const GENERATION_COUNTS = [1, 2, 4, 8, 16] as const;
+export const GENERATION_COUNTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] as const;
 export type GenerationCount = (typeof GENERATION_COUNTS)[number];
 
 export interface ImageSize {
@@ -133,6 +133,7 @@ export const RESOLUTION_PRESETS: ResolutionPreset[] = [
 
 export interface AssetMetadataResponse extends ImageSize {
   id: string;
+  generationId?: string;
   model?: string | null;
 }
 

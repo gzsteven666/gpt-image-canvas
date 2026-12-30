@@ -1,7 +1,18 @@
 export type RuntimeImageProvider = "openai" | "codex" | "none";
 
 export const PROVIDER_SOURCE_IDS = ["env-openai", "local-openai", "codex"] as const;
-export type ProviderSourceId = (typeof PROVIDER_SOURCE_IDS)[number];
+export type CustomProviderId = `custom-${string}`;
+export type ProviderSourceId = (typeof PROVIDER_SOURCE_IDS)[number] | CustomProviderId;
+export const MAX_CUSTOM_PROVIDERS = 12;
+
+export function isCustomId(value: unknown): value is CustomProviderId {
+  return typeof value === "string" && /^custom-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+}
+
+export function isProviderSourceId(value: unknown): value is ProviderSourceId {
+  return isCustomId(value) || PROVIDER_SOURCE_IDS.some((id) => id === value);
+}
+
 export type ProviderSourceKind = "environment" | "local" | "codex";
 export type ProviderSourceStatus = "available" | "missing_api_key" | "missing_codex_session";
 
@@ -70,6 +81,8 @@ export interface SaveLocalOpenAIProviderConfig {
 export interface SaveProviderConfigRequest {
   sourceOrder: ProviderSourceId[];
   localOpenAI?: SaveLocalOpenAIProviderConfig;
+  customProviders?: Array<SaveLocalOpenAIProviderConfig & { id: CustomProviderId; label: string }>;
+  removedProviderIds?: CustomProviderId[];
 }
 
 export interface AuthStatusResponse {

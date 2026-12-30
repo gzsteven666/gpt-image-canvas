@@ -1,58 +1,47 @@
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   Bot,
   CheckCircle2,
-  Database,
-  GripVertical,
   KeyRound,
   Loader2,
   LogOut,
+  Plus,
   RefreshCcw,
   Save,
   Server,
   ShieldCheck,
+  Trash2,
   UserRound,
   X
 } from "lucide-react";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useMemo, useState, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  MAX_CUSTOM_PROVIDERS,
   PROVIDER_SOURCE_IDS,
   type AgentLlmConfigView,
-  type AuthStatusResponse,
+  type CustomProviderId,
   type ProviderConfigResponse,
   type ProviderSourceId,
-  type ProviderSourceView,
-  type SaveAgentLlmConfigRequest,
-  type SaveProviderConfigRequest
+  type ProviderSourceView
 } from "@gpt-image-canvas/shared";
 import { localizedApiErrorMessage, useI18n, type Locale, type Translate } from "../../shared/i18n";
+import {
+  agentDraft, agentPayload, isCustom, isEndpointConfig, needsNewKey, newProvider,
+  providerDrafts, providerOrder, providerPayload, savedKeyFor, updateDraft, type AgentDraft, type ProviderDraft
+} from "./providerDrafts";
+import "./providerDirectory.css";
+import { ProviderPriorityList } from "./ProviderPriorityList";
 
 interface ProviderConfigDialogProps {
+  initialTab?: ProviderConfigTab;
   isAuthLoading: boolean;
   isCodexStarting: boolean;
   onClose: () => void;
   onLogoutCodex: () => Promise<void>;
   onRefreshAgentConfig: () => Promise<AgentLlmConfigView | null>;
-  onRefreshAuthStatus: () => Promise<AuthStatusResponse | null>;
+  onProviderSaved: (saved: ProviderConfigResponse) => void;
   onStartCodexLogin: () => Promise<void>;
-}
-
-interface LocalProviderFormState {
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-  timeoutMs: string;
-}
-
-interface AgentLlmFormState {
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-  timeoutMs: string;
-  supportsVision: boolean;
 }
 
 type DialogMessageTone = "success" | "error";
@@ -63,140 +52,97 @@ interface DialogMessage {
   text: string;
 }
 
-const emptyLocalProviderForm: LocalProviderFormState = {
-  apiKey: "",
-  baseUrl: "",
-  model: "",
-  timeoutMs: "1200000"
-};
-
-const emptyAgentLlmForm: AgentLlmFormState = {
-  apiKey: "",
-  baseUrl: "",
-  model: "",
-  timeoutMs: "60000",
-  supportsVision: false
-};
+const configUrl = { image: "/api/provider-config", agent: "/api/agent-config" };
 
 export function ProviderConfigDialog({
+  initialTab = "image",
   isAuthLoading,
   isCodexStarting,
   onClose,
   onLogoutCodex,
   onRefreshAgentConfig,
-  onRefreshAuthStatus,
+  onProviderSaved,
   onStartCodexLogin
 }: ProviderConfigDialogProps) {
   const { formatDateTime: formatLocaleDateTime, locale, t } = useI18n();
   const [config, setConfig] = useState<ProviderConfigResponse | null>(null);
-  const [agentConfig, setAgentConfig] = useState<AgentLlmConfigView | null>(null);
   const [sourceOrder, setSourceOrder] = useState<ProviderSourceId[]>([...PROVIDER_SOURCE_IDS]);
-  const [localForm, setLocalForm] = useState<LocalProviderFormState>(emptyLocalProviderForm);
-  const [agentForm, setAgentForm] = useState<AgentLlmFormState>(emptyAgentLlmForm);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isAgentConfigLoading, setIsAgentConfigLoading] = useState(true);
-  const [isSaving, setIsSaving] = useState(false);
-  const [message, setMessage] = useState<DialogMessage | null>(null);
-  const [draggingSourceId, setDraggingSourceId] = useState<ProviderSourceId | null>(null);
-  const [activeTab, setActiveTab] = useState<ProviderConfigTab>("image");
+  const [drafts, setDrafts] = useState<ProviderDraft[]>([]);
+  const [selectedId, setSelectedId] = useState<ProviderSourceId>("local-openai");
+  const [removedIds, setRemovedIds] = useState<CustomProviderId[]>([]);
+  const [agentForm, setAgentForm] = useState(() => agentDraft());
+  const [activeTab, setActiveTab] = useState<ProviderConfigTab>(initialTab);
+  const [imageMessage, setImageMessage] = useState<DialogMessage | null>(null);
+  const [agentMessage, setAgentMessage] = useState<DialogMessage | null>(null);
+  const [loading, setLoading] = useState({ image: true, agent: true });
+  const [saving, setSaving] = useState({ image: false, agent: false });
+  const isImage = activeTab === "image";
+  const isLoading = loading[activeTab];
+  const isSaving = saving[activeTab];
+  const message = isImage ? imageMessage : agentMessage;
+  const setMessage = isImage ? setImageMessage : setAgentMessage;
+  const agentConfig = agentForm.saved;
+  const payload = isImage
+    ? config && providerPayload(drafts, sourceOrder, removedIds, config.sourceOrder)
+    : agentPayload(agentForm);
 
   const sourcesById = useMemo(() => {
     return new Map((config?.sources ?? []).map((source) => [source.id, source]));
   }, [config]);
 
   const activeSourceId = config?.activeSource?.id;
-  const localApiKeyMask = config?.localOpenAI.apiKey.value;
-  const hasSavedLocalKey = Boolean(config?.localOpenAI.apiKey.hasSecret);
-  const agentApiKeyMask = agentConfig?.apiKey.value;
-  const hasSavedAgentKey = Boolean(agentConfig?.apiKey.hasSecret);
+  const draftsById = new Map<ProviderSourceId, ProviderDraft>(drafts.map((draft) => [draft.id, draft]));
+  const localForm = draftsById.get(selectedId);
+  const savedKey = localForm && savedKeyFor(localForm);
+  const atLimit = drafts.length - 1 >= MAX_CUSTOM_PROVIDERS;
+  const agentKey = savedKeyFor(agentForm);
   const codexSource = sourcesById.get("codex");
   const codex = codexSource?.details.codex;
   const envSource = sourcesById.get("env-openai");
-  const localSource = sourcesById.get("local-openai");
-  const activeSource = activeSourceId ? sourcesById.get(activeSourceId) : undefined;
-  const availableSourceCount = sourceOrder.filter((sourceId) => sourcesById.get(sourceId)?.available).length;
-  const activeSourceRank = activeSourceId ? sourceOrder.indexOf(activeSourceId) + 1 : 0;
-  const activeSourceTimeout = activeSource?.details.timeoutMs;
+  const availableSourceCount = sourceOrder.filter(isAvailable).length;
 
-  const loadProviderConfig = useCallback(
-    async (signal?: AbortSignal): Promise<ProviderConfigResponse | null> => {
-      setIsLoading(true);
-      setMessage(null);
+  function isAvailable(id: ProviderSourceId) {
+    const draft = draftsById.get(id);
+    if (!draft) return Boolean(sourcesById.get(id)?.available);
+    return Boolean(draft.apiKey.trim() || savedKeyFor(draft)?.hasSecret);
+  }
 
-      try {
-        const response = await fetch("/api/provider-config", { signal });
-        if (!response.ok) {
-          throw new Error(await readProviderConfigError(response, locale, t));
-        }
+  function displayName(id: ProviderSourceId) {
+    if (!isCustom(id)) return t("sourceLabel", { sourceId: id });
+    return draftsById.get(id)?.label.trim() || sourcesById.get(id)?.label || t("providerName");
+  }
 
-        const body = (await response.json()) as ProviderConfigResponse;
-        if (signal?.aborted) {
-          return null;
-        }
-
+  const loadConfig = useCallback(async (tab: ProviderConfigTab, signal?: AbortSignal) => {
+    const report = tab === "image" ? setImageMessage : setAgentMessage;
+    setLoading((current) => ({ ...current, [tab]: true }));
+    report(null);
+    try {
+      const response = await fetch(configUrl[tab], { signal });
+      if (!response.ok) throw new Error(await readProviderConfigError(response, locale, t));
+      const body = await response.json();
+      if (signal?.aborted) return;
+      if (tab === "image") {
         applyProviderConfig(body);
-        return body;
-      } catch (error) {
-        if (!signal?.aborted) {
-          setMessage({
-            tone: "error",
-            text: error instanceof Error ? error.message : t("providerConfigLoadFailed")
-          });
-        }
-        return null;
-      } finally {
-        if (!signal?.aborted) {
-          setIsLoading(false);
-        }
+        setSelectedId(body.activeSource?.id ?? "local-openai");
+      } else applyAgentConfig(body);
+    } catch (error) {
+      if (!signal?.aborted) {
+        report({
+          tone: "error",
+          text: error instanceof Error ? error.message : t(tab === "image" ? "providerConfigLoadFailed" : "agentConfigLoadFailed")
+        });
       }
-    },
-    [locale, t]
-  );
-
-  const loadAgentConfig = useCallback(
-    async (signal?: AbortSignal): Promise<AgentLlmConfigView | null> => {
-      setIsAgentConfigLoading(true);
-      setMessage(null);
-
-      try {
-        const response = await fetch("/api/agent-config", { signal });
-        if (!response.ok) {
-          throw new Error(await readProviderConfigError(response, locale, t));
-        }
-
-        const body = (await response.json()) as AgentLlmConfigView;
-        if (signal?.aborted) {
-          return null;
-        }
-
-        applyAgentConfig(body);
-        return body;
-      } catch (error) {
-        if (!signal?.aborted) {
-          setMessage({
-            tone: "error",
-            text: error instanceof Error ? error.message : t("agentConfigLoadFailed")
-          });
-        }
-        return null;
-      } finally {
-        if (!signal?.aborted) {
-          setIsAgentConfigLoading(false);
-        }
-      }
-    },
-    [locale, t]
-  );
+    } finally {
+      if (!signal?.aborted) setLoading((current) => ({ ...current, [tab]: false }));
+    }
+  }, [locale, t]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadProviderConfig(controller.signal);
-    void loadAgentConfig(controller.signal);
-
-    return () => {
-      controller.abort();
-    };
-  }, [loadAgentConfig, loadProviderConfig]);
+    void loadConfig("image", controller.signal);
+    void loadConfig("agent", controller.signal);
+    return () => controller.abort();
+  }, [loadConfig]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -215,242 +161,99 @@ export function ProviderConfigDialog({
   }, [onClose]);
 
   function applyProviderConfig(nextConfig: ProviderConfigResponse): void {
-    setConfig(nextConfig);
-    setSourceOrder(nextConfig.sourceOrder);
-    setLocalForm({
-      apiKey: "",
-      baseUrl: nextConfig.localOpenAI.baseUrl,
-      model: nextConfig.localOpenAI.model,
-      timeoutMs: String(nextConfig.localOpenAI.timeoutMs)
-    });
+    if (!isEndpointConfig(nextConfig?.localOpenAI) || !Array.isArray(nextConfig.sources) || !Array.isArray(nextConfig.sourceOrder)) {
+      throw new Error(t("providerConfigLoadFailed"));
+    }
+    const nextDrafts = providerDrafts(nextConfig);
+    const order = providerOrder(nextConfig.sourceOrder, nextDrafts);
+    setConfig({ ...nextConfig, sourceOrder: order });
+    setDrafts(nextDrafts);
+    setSourceOrder(order);
+    setRemovedIds([]);
+    setSelectedId((current) => order.includes(current) ? current : "local-openai");
   }
 
   function applyAgentConfig(nextConfig: AgentLlmConfigView): void {
-    setAgentConfig(nextConfig);
-    setAgentForm({
-      apiKey: "",
-      baseUrl: nextConfig.baseUrl,
-      model: nextConfig.model,
-      timeoutMs: String(nextConfig.timeoutMs),
-      supportsVision: nextConfig.supportsVision
-    });
+    if (!isEndpointConfig(nextConfig) || typeof nextConfig.supportsVision !== "boolean") {
+      throw new Error(t("agentConfigLoadFailed"));
+    }
+    setAgentForm(agentDraft(nextConfig));
   }
 
-  function updateLocalForm(patch: Partial<LocalProviderFormState>): void {
-    setLocalForm((current) => ({
-      ...current,
-      ...patch
-    }));
+  function updateLocalForm(patch: Partial<Omit<ProviderDraft, "id" | "saved">>): void {
+    setDrafts((current) => current.map((draft) => draft.id === selectedId ? updateDraft(draft, patch) : draft));
     setMessage(null);
   }
 
-  function updateAgentForm(patch: Partial<AgentLlmFormState>): void {
-    setAgentForm((current) => ({
-      ...current,
-      ...patch
-    }));
+  function addProvider(official: boolean) {
+    if (atLimit) return;
+    const draft = newProvider(official ? t("providerAddOfficial") : t("providerDefaultName", { index: drafts.length }), official);
+    setDrafts([...drafts, draft]);
+    setSourceOrder([...sourceOrder, draft.id]);
+    setSelectedId(draft.id);
     setMessage(null);
   }
 
-  function moveSource(sourceId: ProviderSourceId, direction: -1 | 1): void {
-    setSourceOrder((current) => {
-      const sourceIndex = current.indexOf(sourceId);
-      const targetIndex = sourceIndex + direction;
-      if (sourceIndex < 0 || targetIndex < 0 || targetIndex >= current.length) {
-        return current;
-      }
-
-      const nextOrder = [...current];
-      const [removed] = nextOrder.splice(sourceIndex, 1);
-      nextOrder.splice(targetIndex, 0, removed);
-      return nextOrder;
-    });
+  function removeProvider() {
+    if (!localForm) return;
+    const id = localForm.id;
+    if (!isCustom(id) || !window.confirm(t("providerConfirmDelete", { name: displayName(id) }))) return;
+    if (localForm.saved) setRemovedIds([...removedIds, id]);
+    setDrafts(drafts.filter((item) => item.id !== id));
+    setSourceOrder(sourceOrder.filter((item) => item !== id));
+    setSelectedId("local-openai");
     setMessage(null);
   }
 
-  function moveSourceToDropTarget(sourceId: ProviderSourceId, targetId: ProviderSourceId, pointerY: number, targetRow: HTMLElement): void {
-    if (sourceId === targetId) {
-      return;
-    }
-
-    setSourceOrder((current) => {
-      const targetIndex = current.indexOf(targetId);
-      if (targetIndex < 0) {
-        return current;
-      }
-
-      const rowRect = targetRow.getBoundingClientRect();
-      const insertIndex = pointerY < rowRect.top + rowRect.height / 2 ? targetIndex : targetIndex + 1;
-      const sourceIndex = current.indexOf(sourceId);
-      if (sourceIndex < 0) {
-        return current;
-      }
-
-      const adjustedIndex = sourceIndex < insertIndex ? insertIndex - 1 : insertIndex;
-      if (sourceIndex === adjustedIndex) {
-        return current;
-      }
-
-      const nextOrder = [...current];
-      const [removed] = nextOrder.splice(sourceIndex, 1);
-      nextOrder.splice(Math.max(0, Math.min(adjustedIndex, nextOrder.length)), 0, removed);
-      return nextOrder;
-    });
+  function updateAgentForm(patch: Partial<Omit<AgentDraft, "saved">>): void {
+    setAgentForm((current) => updateDraft(current, patch));
     setMessage(null);
-  }
-
-  function handlePriorityPointerDown(event: PointerEvent<HTMLButtonElement>, sourceId: ProviderSourceId): void {
-    if (event.button !== 0) {
-      return;
-    }
-
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDraggingSourceId(sourceId);
-  }
-
-  function handlePriorityPointerMove(event: PointerEvent<HTMLButtonElement>, sourceId: ProviderSourceId): void {
-    if (draggingSourceId !== sourceId) {
-      return;
-    }
-
-    const target = document.elementFromPoint(event.clientX, event.clientY);
-    const row = target?.closest<HTMLElement>("[data-provider-source-id]");
-    if (!row) {
-      return;
-    }
-
-    const targetId = row?.dataset.providerSourceId as ProviderSourceId | undefined;
-    if (!targetId || !PROVIDER_SOURCE_IDS.includes(targetId)) {
-      return;
-    }
-
-    moveSourceToDropTarget(sourceId, targetId, event.clientY, row);
-  }
-
-  function handlePriorityPointerEnd(event: PointerEvent<HTMLButtonElement>): void {
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    setDraggingSourceId(null);
   }
 
   async function saveProviderConfig(): Promise<void> {
-    if (!config) {
+    if (!payload || isSaving || isLoading) return;
+    if (payload.error) {
+      if ("id" in payload) setSelectedId(payload.id);
+      setMessage({ tone: "error", text: t(payload.error) });
       return;
     }
+    if (!payload.body) return;
 
-    const timeoutMs = Number.parseInt(localForm.timeoutMs, 10);
-    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
-      setMessage({
-        tone: "error",
-        text: t("providerLocalTimeoutInvalid")
-      });
-      return;
-    }
-
-    const shouldPersistAgentConfig = shouldSaveAgentConfig(agentForm, hasSavedAgentKey);
-    const agentTimeoutMs = Number.parseInt(agentForm.timeoutMs, 10);
-    const agentApiKey = agentForm.apiKey.trim();
-    const agentModel = agentForm.model.trim();
-    if (shouldPersistAgentConfig && !agentApiKey && !hasSavedAgentKey) {
-      setMessage({
-        tone: "error",
-        text: t("agentConfigApiKeyRequired")
-      });
-      return;
-    }
-    if (shouldPersistAgentConfig && !agentModel) {
-      setMessage({
-        tone: "error",
-        text: t("agentConfigModelRequired")
-      });
-      return;
-    }
-    if (shouldPersistAgentConfig && (!Number.isInteger(agentTimeoutMs) || agentTimeoutMs <= 0)) {
-      setMessage({
-        tone: "error",
-        text: t("agentConfigTimeoutInvalid")
-      });
-      return;
-    }
-
-    setIsSaving(true);
+    setSaving((current) => ({ ...current, [activeTab]: true }));
     setMessage(null);
-
-    const apiKey = localForm.apiKey.trim();
-    const body: SaveProviderConfigRequest = {
-      sourceOrder,
-      localOpenAI: {
-        apiKey,
-        preserveApiKey: !apiKey && hasSavedLocalKey,
-        baseUrl: localForm.baseUrl.trim(),
-        model: localForm.model.trim(),
-        timeoutMs
-      }
-    };
-    const agentBody: SaveAgentLlmConfigRequest | null = shouldPersistAgentConfig
-      ? {
-          apiKey: agentApiKey,
-          preserveApiKey: !agentApiKey && hasSavedAgentKey,
-          baseUrl: agentForm.baseUrl.trim(),
-          model: agentModel,
-          timeoutMs: agentTimeoutMs,
-          supportsVision: agentForm.supportsVision
-        }
-      : null;
-
     try {
-      const response = await fetch("/api/provider-config", {
+      const response = await fetch(configUrl[activeTab], {
         method: "PUT",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload.body)
       });
-      if (!response.ok) {
-        throw new Error(await readProviderConfigError(response, locale, t));
-      }
-
-      const savedConfig = (await response.json()) as ProviderConfigResponse;
-      let savedAgentConfig: AgentLlmConfigView | null = null;
-      if (agentBody) {
-        const agentResponse = await fetch("/api/agent-config", {
-          method: "PUT",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify(agentBody)
+      if (!response.ok) throw new Error(await readProviderConfigError(response, locale, t));
+      if (isImage) {
+        const saved: ProviderConfigResponse = await response.json();
+        applyProviderConfig(saved);
+        const source = saved.activeSource;
+        setMessage({
+          tone: "success",
+          text: source
+            ? t("providerConfigSavedWithSource", { source: isCustom(source.id) ? source.label : displayName(source.id) })
+            : t("providerConfigSavedNoSource")
         });
-        if (!agentResponse.ok) {
-          throw new Error(await readProviderConfigError(agentResponse, locale, t));
-        }
-        savedAgentConfig = (await agentResponse.json()) as AgentLlmConfigView;
+        onProviderSaved(saved);
+      } else {
+        applyAgentConfig(await response.json());
+        setMessage({ tone: "success", text: t("commonSaved") });
+        void onRefreshAgentConfig();
       }
-
-      applyProviderConfig(savedConfig);
-      if (savedAgentConfig) {
-        applyAgentConfig(savedAgentConfig);
-      }
-      await Promise.all([onRefreshAuthStatus(), onRefreshAgentConfig()]);
-      setMessage({
-        tone: "success",
-        text: savedConfig.activeSource
-          ? t("providerConfigSavedWithSource", { source: sourceLabel(savedConfig.activeSource.id, t) })
-          : t("providerConfigSavedNoSource")
-      });
     } catch (error) {
-      setMessage({
-        tone: "error",
-        text: error instanceof Error ? error.message : t("providerConfigSaveFailed")
-      });
+      setMessage({ tone: "error", text: error instanceof Error ? error.message : t("providerConfigSaveFailed") });
     } finally {
-      setIsSaving(false);
+      setSaving((current) => ({ ...current, [activeTab]: false }));
     }
   }
 
   async function handleLogoutCodex(): Promise<void> {
     await onLogoutCodex();
-    await loadProviderConfig();
+    await loadConfig("image");
   }
 
   function handleStartCodexLogin(): void {
@@ -480,7 +283,7 @@ export function ProviderConfigDialog({
           {isLoading ? (
             <div className="provider-config-loading" data-testid="provider-config-loading" role="status">
               <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-              {t("providerConfigLoading")}
+              {t(isImage ? "providerConfigLoading" : "agentConfigLoading")}
             </div>
           ) : null}
 
@@ -513,7 +316,7 @@ export function ProviderConfigDialog({
               <Server className="size-4" aria-hidden="true" />
               <span className="provider-config-tab__copy">
                 <strong>{t("providerImageModelTab")}</strong>
-                <span>{activeSourceId ? t("providerCurrent", { source: sourceLabel(activeSourceId, t) }) : t("providerCurrentNone")}</span>
+                <span>{t("providerAvailable")} {availableSourceCount}/{sourceOrder.length}</span>
               </span>
             </button>
             <button
@@ -531,7 +334,7 @@ export function ProviderConfigDialog({
               <Bot className="size-4" aria-hidden="true" />
               <span className="provider-config-tab__copy">
                 <strong>{t("agentLlmTitle")}</strong>
-                <span>{isAgentConfigLoading ? t("agentConfigLoading") : agentConfig?.configured ? t("providerAvailable") : t("providerUnavailable")}</span>
+                <span>{loading.agent ? t("agentConfigLoading") : agentConfig?.configured ? t("providerAvailable") : t("providerUnavailable")}</span>
               </span>
             </button>
           </nav>
@@ -546,57 +349,98 @@ export function ProviderConfigDialog({
               key="image"
               role="tabpanel"
             >
-              <section className="provider-overview-card" data-mode="image">
-                <div className="provider-overview-card__copy">
-                  <span className="provider-overview-card__eyebrow">{t("providerImageModelTab")}</span>
-                  <div className="provider-overview-card__headline">
-                    <span className="provider-overview-card__icon">
-                      <SourceIcon sourceId={activeSourceId ?? "env-openai"} />
-                    </span>
-                    <div className="min-w-0">
-                      <h3>{activeSourceId ? sourceLabel(activeSourceId, t) : t("providerCurrentNone")}</h3>
-                      <p>{providerOverviewCopy(activeSourceId, t)}</p>
-                    </div>
+              <div className="provider-directory">
+                <section className="provider-directory-main" aria-labelledby="provider-priority-title">
+                  <h3 id="provider-priority-title">{t("providerDirectory")}</h3>
+                  <p>{t("providerPriorityNote")}</p>
+                  <ProviderPriorityList rows={sourceOrder.map((id) => {
+                    const fields = draftsById.get(id) ?? sourcesById.get(id)?.details;
+                    return { id, name: displayName(id), available: isAvailable(id), baseUrl: fields?.baseUrl, model: fields?.model };
+                  })}
+                    selected={selectedId}
+                    current={activeSourceId}
+                    disabled={isSaving || isLoading || !config}
+                    onSelect={setSelectedId}
+                    onOrder={(order) => {
+                      setSourceOrder(order);
+                      setMessage(null);
+                    }}
+                  />
+                  <div className="provider-add-actions">
+                    <button type="button" className="secondary-action" disabled={!config || isLoading || isSaving || atLimit}
+                      data-testid="provider-custom-add" onClick={() => addProvider(false)}>
+                      <Plus size={16} aria-hidden="true" />{t("providerAddSource")}
+                    </button>
+                    <button type="button" className="secondary-action" disabled={!config || isLoading || isSaving || atLimit}
+                      data-testid="provider-openai-add" onClick={() => addProvider(true)}>
+                      <Plus size={16} aria-hidden="true" />{t("providerAddOfficial")}
+                    </button>
+                    {atLimit && <span role="status">{t("providerLimit", { count: MAX_CUSTOM_PROVIDERS })}</span>}
                   </div>
-                </div>
-                <div className="provider-overview-metrics">
-                  <ProviderMetric label={t("providerFieldAvailability")} value={`${availableSourceCount}/${sourceOrder.length}`} />
-                  <ProviderMetric label={t("providerPriorityTitle")} value={activeSourceRank > 0 ? `${activeSourceRank}/${sourceOrder.length}` : `0/${sourceOrder.length}`} />
-                  <ProviderMetric label={t("providerFieldTimeout")} value={formatTimeout(activeSourceTimeout, t)} />
-                </div>
-              </section>
+                </section>
 
-              <div className="provider-workspace">
-                <div className="provider-workspace__main">
-                  <section className="provider-detail-card provider-detail-card--local" data-testid="provider-local-section" aria-labelledby="provider-local-title">
-                    <ProviderDetailHeader description={t("providerCardLocalHint")} source={localSource} sourceId="local-openai" titleId="provider-local-title" />
-                    <div className="provider-form-grid">
+                {localForm && (
+                  <fieldset className="provider-editor" disabled={isSaving || isLoading} data-testid="provider-local-section"
+                    aria-labelledby="provider-local-title">
+                    <header>
+                      <h3 id="provider-local-title">{displayName(localForm.id)}</h3>
+                      {isCustom(localForm.id) && (
+                        <button type="button" data-testid="provider-custom-remove" title={t("providerDeleteSource")}
+                          aria-label={t("providerDeleteSource")} onClick={removeProvider}>
+                          <Trash2 size={16} aria-hidden="true" />
+                        </button>
+                      )}
+                    </header>
+                    <p>{t("providerCardLocalHint")}</p>
+                    <div className="provider-form-grid" key={localForm.id}>
+                      {isCustom(localForm.id) && (
+                        <label className="provider-field provider-field--span">
+                          <span>{t("providerName")}</span>
+                          <input className="provider-field__control" data-testid="provider-custom-label" maxLength={64} value={localForm.label}
+                            onChange={(event) => updateLocalForm({ label: event.target.value })} />
+                        </label>
+                      )}
+                      <label className="provider-field provider-field--span">
+                        <span>{t("providerFieldBaseUrl")}</span>
+                        <input
+                          className="provider-field__control"
+                          data-testid="provider-local-base-url"
+                          name="localOpenAIBaseUrl"
+                          placeholder={isCustom(localForm.id) ? undefined : t("providerBaseUrlPlaceholder")}
+                          value={localForm.baseUrl}
+                          onChange={(event) => updateLocalForm({ baseUrl: event.target.value })}
+                        />
+                      </label>
                       <label className="provider-field provider-field--span">
                         <span>API Key</span>
                         <input
                           autoComplete="off"
                           className="provider-field__control"
                           data-testid="provider-local-api-key"
+                          disabled={localForm.clearApiKey}
                           name="localOpenAIKey"
-                          placeholder={localApiKeyMask ? t("providerLocalApiKeySaved", { mask: localApiKeyMask }) : t("providerLocalApiKeyPlaceholder")}
+                          placeholder={savedKey?.value ? t("providerLocalApiKeySaved", { mask: savedKey.value }) : t("providerLocalApiKeyPlaceholder")}
                           type="password"
                           value={localForm.apiKey}
                           onChange={(event) => updateLocalForm({ apiKey: event.target.value })}
                         />
                       </label>
-                      <label className="provider-field provider-field--span">
-                        <span>Base URL</span>
-                        <input
-                          className="provider-field__control"
-                          data-testid="provider-local-base-url"
-                          name="localOpenAIBaseUrl"
-                          placeholder={t("providerBaseUrlPlaceholder")}
-                          value={localForm.baseUrl}
-                          onChange={(event) => updateLocalForm({ baseUrl: event.target.value })}
-                        />
-                      </label>
+                      {localForm.saved?.apiKey.hasSecret && (
+                        <label className="provider-toggle-field provider-field--span">
+                          <input
+                            checked={!!localForm.clearApiKey}
+                            data-testid="provider-clear-api-key"
+                            type="checkbox"
+                            onChange={(event) => updateLocalForm({ clearApiKey: event.target.checked })}
+                          />
+                          <span>{t("commonRemove")} API Key</span>
+                        </label>
+                      )}
+                      {needsNewKey(localForm) && !localForm.apiKey.trim() && (
+                        <p role="alert" className="provider-field--span">{t("providerKeyRequiredAfterChange")}</p>
+                      )}
                       <label className="provider-field">
-                        <span>{t("providerFieldModel")}</span>
+                        <span>{t("providerModelDefault")}</span>
                         <input
                           className="provider-field__control"
                           data-testid="provider-local-model"
@@ -618,137 +462,46 @@ export function ProviderConfigDialog({
                         />
                       </label>
                     </div>
-                    {hasSavedLocalKey && !localForm.apiKey ? (
-                      <div className="provider-secret-pill">
-                        <KeyRound className="size-3.5 shrink-0" aria-hidden="true" />
-                        {t("providerLocalApiKeySaved", { mask: localApiKeyMask ?? "" })}
-                      </div>
-                    ) : null}
-                  </section>
-                </div>
-
-                <div className="provider-workspace__side">
-                  <section className="provider-config-priority" aria-labelledby="provider-priority-title">
-                    <div className="provider-section-heading">
-                      <div className="provider-section-heading__copy">
-                        <h3 id="provider-priority-title">{t("providerPriorityTitle")}</h3>
-                        <p>{t("providerPriorityNote")}</p>
-                      </div>
-                      <span>{activeSourceId ? t("providerCurrent", { source: sourceLabel(activeSourceId, t) }) : t("providerCurrentNone")}</span>
-                    </div>
-
-                    <ol className="provider-priority-list" data-testid="provider-priority-list">
-                      {sourceOrder.map((sourceId, index) => {
-                        const source = sourcesById.get(sourceId);
-                        return (
-                          <li
-                            className="provider-priority-item"
-                            data-active={activeSourceId === sourceId}
-                            data-dragging={draggingSourceId === sourceId}
-                            data-provider-source-id={sourceId}
-                            data-testid={`provider-priority-${sourceId}`}
-                            key={sourceId}
-                            title={sourceStatusCopy(source, t)}
-                          >
-                            <button
-                              aria-label={t("providerDragSource", { source: sourceLabel(sourceId, t) })}
-                              className="provider-priority-item__drag"
-                              type="button"
-                              onPointerCancel={handlePriorityPointerEnd}
-                              onPointerDown={(event) => handlePriorityPointerDown(event, sourceId)}
-                              onPointerMove={(event) => handlePriorityPointerMove(event, sourceId)}
-                              onPointerUp={handlePriorityPointerEnd}
-                            >
-                              <GripVertical className="size-4" aria-hidden="true" />
-                            </button>
-                            <span className="provider-priority-item__rank">{index + 1}</span>
-                            <span className="provider-priority-item__icon">
-                              <SourceIcon sourceId={sourceId} />
-                            </span>
-                            <span className="provider-priority-item__copy">
-                              <strong>{sourceLabel(sourceId, t)}</strong>
-                              <span>{sourceStatusCopy(source, t)}</span>
-                            </span>
-                            <span className="provider-priority-item__badge" data-available={source?.available ?? false}>
-                              {source?.available ? t("providerAvailable") : t("providerUnavailable")}
-                            </span>
-                            <span className="provider-priority-item__buttons">
-                              <button
-                                aria-label={t("providerMoveUp", { source: sourceLabel(sourceId, t) })}
-                                className="provider-icon-button"
-                                disabled={index === 0}
-                                type="button"
-                                onClick={() => moveSource(sourceId, -1)}
-                              >
-                                <ArrowUp className="size-3.5" aria-hidden="true" />
-                              </button>
-                              <button
-                                aria-label={t("providerMoveDown", { source: sourceLabel(sourceId, t) })}
-                                className="provider-icon-button"
-                                disabled={index === sourceOrder.length - 1}
-                                type="button"
-                                onClick={() => moveSource(sourceId, 1)}
-                              >
-                                <ArrowDown className="size-3.5" aria-hidden="true" />
-                              </button>
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ol>
-                  </section>
-
-                  <details className="provider-source-catalog">
-                    <summary className="provider-source-catalog__summary">
-                      <div className="provider-section-heading">
-                        <div className="provider-section-heading__copy">
-                          <h3 id="provider-source-catalog-title">{t("providerSourcesTitle")}</h3>
-                          <p>{t("providerSourcesNote")}</p>
-                        </div>
-                      </div>
-                    </summary>
-
-                    <div className="provider-source-catalog__body">
-                      <div className="provider-source-catalog__list">
-                        <ProviderSourceMini description={t("providerCardEnvHint")} source={envSource} sourceId="env-openai">
-                          <MiniRow label={t("providerFieldModel")} value={envSource?.details.model || "gpt-image-2"} />
-                          <MiniRow label={t("providerFieldBaseUrl")} value={envSource?.details.baseUrl || t("providerApiOfficial")} />
-                          <MiniRow label={t("providerFieldTimeout")} value={formatTimeout(envSource?.details.timeoutMs, t)} />
-                          <MiniRow label="Key" masked value={envSource?.secret.value ?? (envSource?.secret.hasSecret ? t("commonSaved") : t("commonNotSet"))} />
-                        </ProviderSourceMini>
-
-                        <ProviderSourceMini
-                          action={
-                            codex?.available ? (
-                              <button className="secondary-action h-10" disabled={isAuthLoading} data-testid="provider-codex-logout" type="button" onClick={() => void handleLogoutCodex()}>
-                                {isAuthLoading ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <LogOut className="size-4" aria-hidden="true" />}
-                                {t("providerLogoutCodex")}
-                              </button>
-                            ) : (
-                              <button
-                                className="secondary-action h-10"
-                                disabled={isAuthLoading || isCodexStarting}
-                                data-testid="provider-codex-login"
-                                type="button"
-                                onClick={handleStartCodexLogin}
-                              >
-                                {isCodexStarting ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <KeyRound className="size-4" aria-hidden="true" />}
-                                {t("providerLoginCodex")}
-                              </button>
-                            )
-                          }
-                          description={codex?.available ? t("providerStatusCodexCopy") : sourceStatusCopy(codexSource, t)}
-                          source={codexSource}
-                          sourceId="codex"
+                  </fieldset>
+                )}
+                {selectedId === "env-openai" && (
+                  <ProviderSourceMini description={t("providerCardEnvHint")} source={envSource} sourceId="env-openai">
+                    <MiniRow label={t("providerFieldModel")} value={envSource?.details.model || "gpt-image-2"} />
+                    <MiniRow label={t("providerFieldBaseUrl")} value={envSource?.details.baseUrl || t("providerApiOfficial")} />
+                    <MiniRow label={t("providerFieldTimeout")} value={formatTimeout(envSource?.details.timeoutMs, t)} />
+                    <MiniRow label="Key" masked value={envSource?.secret.value ?? (envSource?.secret.hasSecret ? t("commonSaved") : t("commonNotSet"))} />
+                  </ProviderSourceMini>
+                )}
+                {selectedId === "codex" && (
+                  <ProviderSourceMini
+                    action={
+                      codex?.available ? (
+                        <button className="secondary-action h-10" disabled={isAuthLoading} data-testid="provider-codex-logout" type="button" onClick={() => void handleLogoutCodex()}>
+                          {isAuthLoading ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <LogOut className="size-4" aria-hidden="true" />}
+                          {t("providerLogoutCodex")}
+                        </button>
+                      ) : (
+                        <button
+                          className="secondary-action h-10"
+                          disabled={isAuthLoading || isCodexStarting}
+                          data-testid="provider-codex-login"
+                          type="button"
+                          onClick={handleStartCodexLogin}
                         >
-                          <MiniRow label={t("providerFieldAccount")} value={codex?.email ?? codex?.accountId ?? t("providerLoggedOut")} />
-                          <MiniRow label={t("providerFieldExpiresAt")} value={formatOptionalDateTime(codex?.expiresAt, formatLocaleDateTime, t)} />
-                          <MiniRow label={t("providerFieldRefreshedAt")} value={formatOptionalDateTime(codex?.refreshedAt, formatLocaleDateTime, t)} />
-                        </ProviderSourceMini>
-                      </div>
-                    </div>
-                  </details>
-                </div>
+                          {isCodexStarting ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <KeyRound className="size-4" aria-hidden="true" />}
+                          {t("providerLoginCodex")}
+                        </button>
+                      )
+                    }
+                    description={codex?.available ? t("providerStatusCodexCopy") : codex?.unavailableReason || t(codexSource ? "providerSourceMissingCodex" : "providerSourcePending")}
+                    source={codexSource}
+                    sourceId="codex"
+                  >
+                    <MiniRow label={t("providerFieldAccount")} value={codex?.email ?? codex?.accountId ?? t("providerLoggedOut")} />
+                    <MiniRow label={t("providerFieldExpiresAt")} value={formatOptionalDateTime(codex?.expiresAt, formatLocaleDateTime, t)} />
+                    <MiniRow label={t("providerFieldRefreshedAt")} value={formatOptionalDateTime(codex?.refreshedAt, formatLocaleDateTime, t)} />
+                  </ProviderSourceMini>
+                )}
               </div>
             </div>
           ) : (
@@ -773,20 +526,7 @@ export function ProviderConfigDialog({
                     </div>
                     <ProviderAvailabilityBadge available={agentConfig?.configured ?? false} />
                   </header>
-                  <div className="provider-form-grid">
-                    <label className="provider-field provider-field--span">
-                      <span>API Key</span>
-                      <input
-                        autoComplete="off"
-                        className="provider-field__control"
-                        data-testid="provider-agent-api-key"
-                        name="agentLlmKey"
-                        placeholder={agentApiKeyMask ? t("agentConfigApiKeySaved", { mask: agentApiKeyMask }) : t("agentConfigApiKeyPlaceholder")}
-                        type="password"
-                        value={agentForm.apiKey}
-                        onChange={(event) => updateAgentForm({ apiKey: event.target.value })}
-                      />
-                    </label>
+                  <fieldset className="provider-form-grid" disabled={isLoading || isSaving || !agentConfig}>
                     <label className="provider-field provider-field--span">
                       <span>Base URL</span>
                       <input
@@ -796,6 +536,19 @@ export function ProviderConfigDialog({
                         placeholder={t("agentConfigBaseUrlPlaceholder")}
                         value={agentForm.baseUrl}
                         onChange={(event) => updateAgentForm({ baseUrl: event.target.value })}
+                      />
+                    </label>
+                    <label className="provider-field provider-field--span">
+                      <span>API Key</span>
+                      <input
+                        autoComplete="off"
+                        className="provider-field__control"
+                        data-testid="provider-agent-api-key"
+                        name="agentLlmKey"
+                        placeholder={agentKey?.value ? t("agentConfigApiKeySaved", { mask: agentKey.value }) : t("agentConfigApiKeyPlaceholder")}
+                        type="password"
+                        value={agentForm.apiKey}
+                        onChange={(event) => updateAgentForm({ apiKey: event.target.value })}
                       />
                     </label>
                     <label className="provider-field provider-field--span">
@@ -830,11 +583,14 @@ export function ProviderConfigDialog({
                       />
                       <span>{t("agentConfigSupportsVision")}</span>
                     </label>
-                  </div>
-                  {hasSavedAgentKey && !agentForm.apiKey ? (
+                  </fieldset>
+                  {needsNewKey(agentForm) && !agentForm.apiKey.trim() && (
+                    <p role="alert" className="mt-2 text-sm text-[var(--danger)]">{t("providerKeyRequiredAfterChange")}</p>
+                  )}
+                  {agentKey?.hasSecret && !agentForm.apiKey ? (
                     <div className="provider-secret-pill">
                       <KeyRound className="size-3.5 shrink-0" aria-hidden="true" />
-                      {t("agentConfigApiKeySaved", { mask: agentApiKeyMask ?? "" })}
+                      {t("agentConfigApiKeySaved", { mask: agentKey.value ?? "" })}
                     </div>
                   ) : null}
                 </section>
@@ -847,17 +603,14 @@ export function ProviderConfigDialog({
         <footer className="provider-config-dialog__footer">
           <button
             className="secondary-action h-10"
-            disabled={isLoading || isAgentConfigLoading || isSaving}
+            disabled={isLoading || isSaving}
             type="button"
-            onClick={() => {
-              void loadProviderConfig();
-              void loadAgentConfig();
-            }}
+            onClick={() => void loadConfig(activeTab)}
           >
             <RefreshCcw className="size-4" aria-hidden="true" />
             {t("providerRefresh")}
           </button>
-          <button className="primary-action h-10" data-testid="provider-config-save" disabled={isLoading || isAgentConfigLoading || isSaving || !config} type="button" onClick={() => void saveProviderConfig()}>
+          <button className="primary-action h-10" data-testid="provider-config-save" disabled={isLoading || isSaving || !payload || payload.body === null} type="button" onClick={() => void saveProviderConfig()}>
             {isSaving ? <Loader2 className="size-4 animate-spin" aria-hidden="true" /> : <Save className="size-4" aria-hidden="true" />}
             {t("providerSave")}
           </button>
@@ -867,33 +620,6 @@ export function ProviderConfigDialog({
   );
 
   return createPortal(dialog, document.body);
-}
-
-function ProviderDetailHeader({
-  description,
-  source,
-  sourceId,
-  titleId
-}: {
-  description?: string;
-  source: ProviderSourceView | undefined;
-  sourceId: ProviderSourceId;
-  titleId: string;
-}) {
-  const { t } = useI18n();
-
-  return (
-    <header className="provider-detail-card__header">
-      <span className="provider-detail-card__icon">
-        <SourceIcon sourceId={sourceId} />
-      </span>
-      <div className="min-w-0">
-        <h3 id={titleId}>{sourceLabel(sourceId, t)}</h3>
-        {description ? <p>{description}</p> : null}
-      </div>
-      <ProviderAvailabilityBadge available={source?.available ?? false} />
-    </header>
-  );
 }
 
 function ProviderSourceMini({
@@ -907,7 +633,7 @@ function ProviderSourceMini({
   children: ReactNode;
   description?: string;
   source: ProviderSourceView | undefined;
-  sourceId: ProviderSourceId;
+  sourceId: "env-openai" | "codex";
 }) {
   const { t } = useI18n();
 
@@ -915,10 +641,10 @@ function ProviderSourceMini({
     <section className="provider-source-mini" data-available={source?.available ?? false} data-testid={`provider-${sourceId}-mini`}>
       <header className="provider-source-mini__header">
         <span className="provider-source-mini__icon">
-          <SourceIcon sourceId={sourceId} />
+          {sourceId === "env-openai" ? <Server className="size-4" aria-hidden /> : <UserRound className="size-4" aria-hidden />}
         </span>
         <div className="provider-source-mini__copy">
-          <h3>{sourceLabel(sourceId, t)}</h3>
+          <h3>{t("sourceLabel", { sourceId })}</h3>
           {description ? <p>{description}</p> : null}
         </div>
         <ProviderAvailabilityBadge available={source?.available ?? false} />
@@ -940,15 +666,6 @@ function ProviderAvailabilityBadge({ available }: { available: boolean }) {
   );
 }
 
-function ProviderMetric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="provider-metric">
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
-  );
-}
-
 function MiniRow({ label, masked = false, value }: { label: string; masked?: boolean; value: string }) {
   return (
     <div className="provider-mini-row">
@@ -958,41 +675,6 @@ function MiniRow({ label, masked = false, value }: { label: string; masked?: boo
   );
 }
 
-function SourceIcon({ sourceId }: { sourceId: ProviderSourceId }) {
-  if (sourceId === "env-openai") {
-    return <Server className="size-4" aria-hidden="true" />;
-  }
-
-  if (sourceId === "local-openai") {
-    return <Database className="size-4" aria-hidden="true" />;
-  }
-
-  return <UserRound className="size-4" aria-hidden="true" />;
-}
-
-function sourceLabel(sourceId: ProviderSourceId, t: Translate): string {
-  return t("sourceLabel", { sourceId });
-}
-
-function sourceStatusCopy(source: ProviderSourceView | undefined, t: Translate): string {
-  if (!source) {
-    return t("providerSourcePending");
-  }
-
-  if (source.available) {
-    return t("providerSourceConfigured");
-  }
-
-  if (source.id === "codex") {
-    return source.details.codex?.unavailableReason || t("providerSourceMissingCodex");
-  }
-
-  if (source.id === "local-openai") {
-    return t("providerSourceMissingKey");
-  }
-
-  return t("providerSourceMissingOpenAIKey");
-}
 
 function formatTimeout(value: number | undefined, t: Translate): string {
   if (!value) {
@@ -1008,32 +690,6 @@ function formatOptionalDateTime(value: string | undefined, formatDateTime: (valu
   }
 
   return formatDateTime(value);
-}
-
-function providerOverviewCopy(sourceId: ProviderSourceId | undefined, t: Translate): string {
-  if (sourceId === "env-openai") {
-    return t("providerStatusEnvCopy");
-  }
-
-  if (sourceId === "local-openai") {
-    return t("providerStatusLocalCopy");
-  }
-
-  if (sourceId === "codex") {
-    return t("providerStatusCodexCopy");
-  }
-
-  return t("providerStatusNoneCopy");
-}
-
-function shouldSaveAgentConfig(form: AgentLlmFormState, hasSavedApiKey: boolean): boolean {
-  return Boolean(
-    hasSavedApiKey ||
-      form.apiKey.trim() ||
-      form.baseUrl.trim() ||
-      form.model.trim() ||
-      form.supportsVision
-  );
 }
 
 async function readProviderConfigError(response: Response, locale: Locale, t: Translate): Promise<string> {

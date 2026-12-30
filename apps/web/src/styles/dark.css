@@ -525,7 +525,6 @@
 .app-root[data-canvas-theme="dark"] .prompt-textarea,
 .app-root[data-canvas-theme="dark"] .segmented-control,
 .app-root[data-canvas-theme="dark"] .quick-size-button,
-.app-root[data-canvas-theme="dark"] .history-item,
 .app-root[data-canvas-theme="dark"] .secondary-action {
   border-color: var(--line);
   background: #161210;
@@ -609,44 +608,21 @@
 .app-root[data-canvas-theme="dark"] .provider-config-dialog__footer,
 .app-root[data-canvas-theme="dark"] .provider-config-loading,
 .app-root[data-canvas-theme="dark"] .provider-config-message,
-.app-root[data-canvas-theme="dark"] .provider-overview-card,
-.app-root[data-canvas-theme="dark"] .provider-metric,
-.app-root[data-canvas-theme="dark"] .provider-config-priority,
 .app-root[data-canvas-theme="dark"] .provider-detail-card,
-.app-root[data-canvas-theme="dark"] .provider-source-catalog,
 .app-root[data-canvas-theme="dark"] .provider-source-mini,
-.app-root[data-canvas-theme="dark"] .provider-priority-item,
 .app-root[data-canvas-theme="dark"] .provider-field__control,
 .app-root[data-canvas-theme="dark"] .provider-toggle-field,
-.app-root[data-canvas-theme="dark"] .provider-priority-item__drag,
-.app-root[data-canvas-theme="dark"] .provider-icon-button,
 .app-root[data-canvas-theme="dark"] .provider-config-tab,
 .app-root[data-canvas-theme="dark"] .provider-config-tabs {
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.04);
 }
 
-.app-root[data-canvas-theme="dark"] .provider-priority-item[data-active="true"],
 .app-root[data-canvas-theme="dark"] .provider-config-tab[data-active="true"] {
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.04),
     0 16px 34px rgb(0 0 0 / 0.26);
 }
 
-.app-root[data-canvas-theme="dark"] .provider-source-catalog .provider-source-mini + .provider-source-mini,
-.app-root[data-canvas-theme="dark"] .provider-priority-item {
-  border-top-color: rgb(255 255 255 / 0.08);
-}
-
-.app-root[data-canvas-theme="dark"] .provider-source-catalog__summary .provider-section-heading::after {
-  border-color: rgb(255 247 237 / 0.48);
-}
-
-.app-root[data-canvas-theme="dark"] .provider-metric {
-  background: rgb(255 247 237 / 0.04);
-}
-
-.app-root[data-canvas-theme="dark"] .provider-overview-card__icon,
-.app-root[data-canvas-theme="dark"] .provider-priority-item__icon,
 .app-root[data-canvas-theme="dark"] .provider-detail-card__icon,
 .app-root[data-canvas-theme="dark"] .provider-source-mini__icon {
   border-color: rgb(45 212 191 / 0.22);

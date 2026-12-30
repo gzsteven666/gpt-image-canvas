@@ -69,7 +69,8 @@ Stores image provider source order and local OpenAI-compatible settings.
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | text | Primary key. |
-| `source_order_json` | text | Required serialized provider source order. |
+| `label` | text | Display name for a named custom provider. Existing `active` row stays unnamed. |
+| `source_order_json` | text | Priority order on `active`. Named rows have a stable `custom-<UUID>` ID and an empty list. |
 | `local_api_key` | text | Optional local API key. |
 | `local_base_url` | text | Optional OpenAI-compatible base URL. |
 | `local_model` | text | Optional image model. |
@@ -145,6 +146,13 @@ Stores local Codex OAuth session state.
 | `created_at` | text | Required ISO timestamp. |
 | `updated_at` | text | Required ISO timestamp. |
 
+## `generation_queue_settings`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | integer | Single row with ID 1. |
+| `concurrency` | integer | Maximum concurrent image requests across providers. Range 1 to 4, initially 2. |
+
 ## `generation_records`
 
 Stores one generation request and its overall status.
@@ -159,12 +167,18 @@ Stores one generation request and its overall status.
 | `width` | integer | Required output width. |
 | `height` | integer | Required output height. |
 | `quality` | text | Required image quality. |
+| `model` | text | Optional image model. |
+| `provider_source_id` | text | Optional image provider source ID. |
+| `provider_label` | text | Optional image provider display name. |
 | `output_format` | text | Required output format. |
 | `count` | integer | Required requested output count. |
 | `status` | text | Required generation status. |
 | `error` | text | Optional generation error. |
 | `reference_asset_id` | text | Optional legacy reference to `assets.id`. |
 | `created_at` | text | Required ISO timestamp. |
+| `started_at` | text | ISO timestamp of the first image request. Null for queued or legacy records. |
+| `completed_at` | text | ISO timestamp of the terminal transition, including cancellation or interruption. Nullable for legacy records. |
+| `deleted_slots` | integer | Bit mask of successful slots removed during a running task. Recovery skips these slots. |
 
 ## `generation_outputs`
 
@@ -174,6 +188,7 @@ Stores individual output status and asset linkage for a generation.
 | --- | --- | --- |
 | `id` | text | Primary key. |
 | `generation_id` | text | Required reference to `generation_records.id`; cascades on delete. |
+| `output_index` | integer | Zero-based slot, unique within the generation. Deletion leaves gaps. Legacy rows use creation time, then rowid. |
 | `status` | text | Required output status. |
 | `asset_id` | text | Optional reference to `assets.id`. |
 | `error` | text | Optional output error. |

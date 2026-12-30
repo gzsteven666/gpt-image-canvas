@@ -33,6 +33,8 @@ import {
 } from "./planner.js";
 import { resolveAvailablePlanningSkillLoadout } from "./skill-store.js";
 import { getStoredAssetFile, saveReferenceImageInput } from "../generation/image-generation.js";
+import { getProviderConfig } from "../providers/provider-config.js";
+import { getConfiguredImageModel } from "../../infrastructure/providers/image-provider.js";
 
 const OPEN_READY_STATE = 1;
 const AGENT_SOCKET_SERVER_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -441,6 +443,20 @@ function handleAgentWorkMessage(message: AgentClientMessage, session: AgentSocke
   });
 }
 
+function resolvePlanImageDefaults(defaults: unknown): unknown {
+  const input = defaults ?? {};
+  if (!isRecord(input) || (input.providerSourceId !== undefined && input.model !== undefined)) {
+    return defaults;
+  }
+
+  const { sources, activeSource } = getProviderConfig();
+  const id = input.providerSourceId === undefined ? activeSource?.id : input.providerSourceId;
+  const source = sources.find((candidate) => candidate.id === id && candidate.available);
+  if (!source) return defaults;
+
+  return { providerSourceId: source.id, model: source.details.model ?? getConfiguredImageModel(), ...input };
+}
+
 async function handleAgentPlanMessage(
   message: Extract<AgentClientMessage, { type: "user_message" }>,
   session: AgentSocketSession,
@@ -545,7 +561,7 @@ async function handleAgentPlanMessage(
   try {
     result = await createGenerationPlan({
       userText: message.text,
-      defaults: message.defaults,
+      defaults: resolvePlanImageDefaults(message.defaults),
       selectedReferences: selectedReferencesForPlanner,
       conversationContext,
       plannerOptions: message.plannerOptions,
@@ -1129,7 +1145,7 @@ function hasFollowUpEditAction(userText: string): boolean {
 }
 
 function hasAllPreviousOutputsTarget(userText: string): boolean {
-  return /(?:\u6240\u6709|\u5168\u90e8|\u6bcf\u5f20|\u6bcf\u4e00\u5f20|\u6bcf\u4e2a|\u4e0a\u4e00\u8f6e\u8f93\u51fa|\u4e0a\u6b21\u8f93\u51fa|all|each|every|previous outputs?|latest outputs?|generated outputs?)/iu.test(
+  return /(?:\u6240\u6709|\u5168\u90e8|\u6bcf\u5f20|\u6bcf\u4e00\u5f20|\u6bcf\u4e2a|\u4e0a\u4e00\u8f6e\u8f93\u51fa|\u4e0a\u6b21\u8f93\u51fa|\b(?:all|each|every|(?:previous|latest|generated) outputs?)\b)/iu.test(
     normalizeAgentContextText(userText)
   );
 }
@@ -1150,24 +1166,13 @@ function extractRequestedOutputIndexes(userText: string): number[] {
   const text = normalizeAgentContextText(userText);
   const indexes = new Set<number>();
 
-  for (const match of text.matchAll(/(?:\u7b2c|#)\s*(\d{1,2})\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd|image|output|picture)?/giu)) {
-    const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
-      indexes.add(index);
-    }
-  }
-
-  for (const match of text.matchAll(/(?:image|output|picture)\s*(?:#|number|no\.?)?\s*(\d{1,2})\b/giu)) {
-    const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
-      indexes.add(index);
-    }
-  }
-
-  for (const match of text.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)\s+(?:image|output|picture)\b/giu)) {
-    const index = Number(match[1]);
-    if (Number.isSafeInteger(index)) {
-      indexes.add(index);
+  for (const pattern of [
+    /(?:\u7b2c|#)\s*(\d+)\s*(?:\u5f20|\u4e2a|\u5e45|\u4efd|image|output|picture)?/giu,
+    /(?:image|output|picture)\s*(?:#|number|no\.?)?\s*(\d+)\b/giu,
+    /\b(\d+)(?:st|nd|rd|th)\s+(?:image|output|picture)\b/giu
+  ]) {
+    for (const match of text.matchAll(pattern)) {
+      indexes.add(Number(match[1]));
     }
   }
 

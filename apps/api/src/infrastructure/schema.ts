@@ -49,6 +49,7 @@ export const storageConfigs = sqliteTable("storage_configs", {
 
 export const providerConfigs = sqliteTable("provider_configs", {
   id: text("id").primaryKey(),
+  label: text("label"),
   sourceOrderJson: text("source_order_json").notNull(),
   localApiKey: text("local_api_key"),
   localBaseUrl: text("local_base_url"),
@@ -139,6 +140,11 @@ export const codexOAuthTokens = sqliteTable("codex_oauth_tokens", {
   updatedAt: text("updated_at").notNull()
 });
 
+export const generationQueueSettings = sqliteTable("generation_queue_settings", {
+  id: integer("id").primaryKey(),
+  concurrency: integer("concurrency").notNull()
+});
+
 export const generationRecords = sqliteTable("generation_records", {
   providerSourceId: text("provider_source_id"),
   providerLabel: text("provider_label"),
@@ -156,11 +162,15 @@ export const generationRecords = sqliteTable("generation_records", {
   status: text("status").notNull(),
   error: text("error"),
   referenceAssetId: text("reference_asset_id").references(() => assets.id),
+  startedAt: text("started_at"),
+  completedAt: text("completed_at"),
+  deletedSlots: integer("deleted_slots").notNull().default(0),
   createdAt: text("created_at").notNull()
 });
 
 export const generationOutputs = sqliteTable("generation_outputs", {
   id: text("id").primaryKey(),
+  outputIndex: integer("output_index").notNull(),
   generationId: text("generation_id")
     .notNull()
     .references(() => generationRecords.id, { onDelete: "cascade" }),

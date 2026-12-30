@@ -1,3 +1,4 @@
+import type { ProviderSourceId } from "./provider-config.js";
 import type {
   AssetCloudUploadStatus,
   CloudStorageProvider,
@@ -62,6 +63,7 @@ export interface AgentSelectedCanvasReference {
 }
 
 export interface GenerationPlanDefaults {
+  providerSourceId?: ProviderSourceId;
   model?: string;
   size: ImageSize;
   quality: ImageQuality;
@@ -181,6 +183,7 @@ export interface GeneratedAssetCloudInfo {
 
 export interface GenerationOutput {
   id: string;
+  outputIndex?: number;
   status: OutputStatus;
   asset?: GeneratedAsset;
   error?: string;
@@ -204,6 +207,9 @@ export interface GenerationRecord {
   referenceAssetIds?: string[];
   referenceAssetId?: string;
   createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  retryAt?: string;
   outputs: GenerationOutput[];
 }
 

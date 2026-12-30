@@ -36,7 +36,7 @@ export function getAuthStatus(): AuthStatusResponse {
   const providerConfig = getProviderConfig();
   const codex = providerConfig.sources.find((source) => source.id === "codex")?.details.codex ?? codexSessionView(getCodexTokenRow());
   const openaiConfigured = providerConfig.sources.some(
-    (source) => (source.id === "env-openai" || source.id === "local-openai") && source.available
+    (source) => source.kind !== "codex" && source.available
   );
 
   return {

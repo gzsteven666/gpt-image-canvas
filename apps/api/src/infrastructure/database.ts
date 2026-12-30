@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS storage_configs (
 
 CREATE TABLE IF NOT EXISTS provider_configs (
   id TEXT PRIMARY KEY NOT NULL,
+  label TEXT,
   source_order_json TEXT NOT NULL,
   local_api_key TEXT,
   local_base_url TEXT,
@@ -187,6 +188,12 @@ CREATE TABLE IF NOT EXISTS codex_oauth_tokens (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS generation_queue_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  concurrency INTEGER NOT NULL CHECK (concurrency BETWEEN 1 AND 4)
+);
+INSERT OR IGNORE INTO generation_queue_settings (id, concurrency) VALUES (1, 2);
+
 CREATE TABLE IF NOT EXISTS generation_records (
   id TEXT PRIMARY KEY NOT NULL,
   mode TEXT NOT NULL,
@@ -207,6 +214,7 @@ CREATE TABLE IF NOT EXISTS generation_records (
 CREATE TABLE IF NOT EXISTS generation_outputs (
   id TEXT PRIMARY KEY NOT NULL,
   generation_id TEXT NOT NULL REFERENCES generation_records(id) ON DELETE CASCADE,
+  output_index INTEGER NOT NULL,
   status TEXT NOT NULL,
   asset_id TEXT REFERENCES assets(id),
   error TEXT,
@@ -222,7 +230,6 @@ CREATE TABLE IF NOT EXISTS generation_reference_assets (
 );
 
 CREATE INDEX IF NOT EXISTS generation_records_created_at_idx ON generation_records(created_at);
-CREATE INDEX IF NOT EXISTS generation_outputs_generation_id_idx ON generation_outputs(generation_id);
 CREATE INDEX IF NOT EXISTS generation_outputs_asset_id_idx ON generation_outputs(asset_id);
 CREATE INDEX IF NOT EXISTS generation_reference_assets_generation_id_idx ON generation_reference_assets(generation_id);
 CREATE INDEX IF NOT EXISTS generation_reference_assets_asset_id_idx ON generation_reference_assets(asset_id);
@@ -258,6 +265,7 @@ ensureColumn("codex_oauth_tokens", "refreshed_at", "refreshed_at TEXT");
 ensureColumn("codex_oauth_tokens", "unavailable_at", "unavailable_at TEXT");
 ensureColumn("codex_oauth_tokens", "unavailable_reason", "unavailable_reason TEXT");
 ensureColumn("provider_configs", "source_order_json", "source_order_json TEXT NOT NULL DEFAULT '[\"env-openai\",\"local-openai\",\"codex\"]'");
+ensureColumn("provider_configs", "label", "label TEXT");
 ensureColumn("provider_configs", "local_api_key", "local_api_key TEXT");
 ensureColumn("provider_configs", "local_base_url", "local_base_url TEXT");
 ensureColumn("provider_configs", "local_model", "local_model TEXT");
@@ -283,6 +291,30 @@ migrateStorageConfigRows();
 ensureColumn("generation_records", "model", "model TEXT");
 ensureColumn("generation_records", "provider_source_id", "provider_source_id TEXT");
 ensureColumn("generation_records", "provider_label", "provider_label TEXT");
+ensureColumn("generation_records", "started_at", "started_at TEXT");
+ensureColumn("generation_records", "completed_at", "completed_at TEXT");
+ensureColumn("generation_records", "deleted_slots", "deleted_slots INTEGER NOT NULL DEFAULT 0");
+sqlite.transaction(() => {
+  if (ensureColumn("generation_outputs", "output_index", "output_index INTEGER NOT NULL DEFAULT 0")) {
+    sqlite.exec(`
+      UPDATE generation_outputs SET output_index = ranked.idx
+      FROM (
+        SELECT rowid AS rid, ROW_NUMBER() OVER (PARTITION BY generation_id ORDER BY created_at, rowid) - 1 AS idx
+        FROM generation_outputs
+      ) AS ranked
+      WHERE generation_outputs.rowid = ranked.rid
+    `);
+  }
+  sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS generation_output_slot_idx ON generation_outputs(generation_id, output_index)");
+})();
+sqlite.exec(`
+  CREATE TEMP TRIGGER IF NOT EXISTS remember_deleted_generation_slot
+  AFTER DELETE ON generation_outputs WHEN OLD.status = 'succeeded'
+  BEGIN
+    UPDATE generation_records SET deleted_slots = deleted_slots | (1 << OLD.output_index)
+    WHERE id = OLD.generation_id AND status IN ('pending', 'running');
+  END;
+`);
 backfillGenerationReferenceAssets();
 ensureProviderConfigRow();
 ensureAgentLlmConfigRow();
@@ -294,13 +326,14 @@ export function closeDatabase(): void {
   sqlite.close();
 }
 
-function ensureColumn(tableName: string, columnName: string, definition: string): void {
+function ensureColumn(tableName: string, columnName: string, definition: string): boolean {
   const columns = sqlite.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
   if (columns.some((column) => column.name === columnName)) {
-    return;
+    return false;
   }
 
   sqlite.exec(`ALTER TABLE ${tableName} ADD COLUMN ${definition}`);
+  return true;
 }
 
 function migrateStorageConfigRows(): void {

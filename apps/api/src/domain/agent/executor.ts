@@ -3,6 +3,7 @@ import {
   composePrompt,
   IMAGE_QUALITIES,
   isImageModel,
+  isProviderSourceId,
   MAX_GENERATION_JOB_REFERENCES,
   MAX_GENERATION_PLAN_IMAGES,
   sizeToApiValue,
@@ -68,6 +69,7 @@ export function isExecutableGenerationPlan(value: unknown): value is GenerationP
     isPlanStatus(value.status) &&
     isRecord(value.defaults) &&
     (value.defaults.model === undefined || isImageModel(value.defaults.model)) &&
+    (value.defaults.providerSourceId === undefined || isProviderSourceId(value.defaults.providerSourceId)) &&
     isImageSize(value.defaults.size) &&
     isQuality(value.defaults.quality) &&
     isOutputFormat(value.defaults.outputFormat) &&
@@ -89,7 +91,10 @@ export async function executeGenerationPlan(input: AgentPlanExecutionInput): Pro
   let provider: ImageProvider;
   try {
     throwIfAborted(input.signal);
-    provider = input.provider ?? (await createConfiguredImageProvider(input.signal));
+    if (!input.provider && !plan.defaults.providerSourceId) {
+      throw new Error("Select an Agent image provider before confirming this plan.");
+    }
+    provider = input.provider ?? (await createConfiguredImageProvider(input.signal, plan.defaults.providerSourceId));
   } catch (error) {
     if (isAbortError(error, input.signal)) {
       markPlanCancelled(plan);
@@ -120,14 +125,16 @@ export async function executeGenerationPlan(input: AgentPlanExecutionInput): Pro
         break;
       }
 
-      for (const job of queuedJobs) {
-        if (dependencyFailed(plan, job.id)) {
-          const reason = "Blocked because an upstream Agent job failed or was cancelled.";
-          job.status = "blocked";
-          job.error = reason;
-          job.outputs = [];
-          emitJobBlocked(input, plan, job.id, reason);
+      const reason = "Blocked because an upstream Agent job failed or was cancelled.";
+      while (true) {
+        const job = queuedJobs.find((candidate) => candidate.status === "queued" && dependencyFailed(plan, candidate.id));
+        if (!job) {
+          break;
         }
+        job.status = "blocked";
+        job.error = reason;
+        job.outputs = [];
+        emitJobBlocked(input, plan, job.id, reason);
       }
 
       plan.updatedAt = new Date().toISOString();

@@ -1,23 +1,22 @@
 import { createHash } from "node:crypto";
 import { readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type {
-  GeneratedAsset,
   GalleryImageItem,
   GalleryResponse,
   GenerationRecord as ApiGenerationRecord,
-  GenerationStatus,
   ImageMode,
   ImageQuality,
   OutputFormat,
-  OutputStatus,
   ProjectState
 } from "../contracts.js";
+import { cleanupAssets } from "../assets/asset-cleanup.js";
+import { readGenerationHistory, toGeneratedAsset } from "../generation/records.js";
 import { db } from "../../infrastructure/database.js";
 import { runtimePaths } from "../../infrastructure/runtime.js";
-import { assets, generationOutputs, generationRecords, generationReferenceAssets, projects } from "../../infrastructure/schema.js";
+import { assets, generationOutputs, generationRecords, projects } from "../../infrastructure/schema.js";
 
 export const DEFAULT_PROJECT_ID = "default";
 const DEFAULT_PROJECT_NAME = "Default Project";
@@ -36,10 +35,10 @@ const PROJECT_SNAPSHOT_BACKUP_MIN_INTERVAL_MS = readPositiveIntegerEnv(
 );
 const LARGE_PROJECT_SNAPSHOT_BYTES = 1024 * 1024;
 const EMPTY_PROJECT_OVERWRITE_BYTES = 16 * 1024;
-const EMPTY_PROJECT_STORE_RECORDS = 2;
 const fallbackWarnings = new Set<string>();
 
 interface ProjectSnapshotInput {
+  expectedVersion?: string;
   name?: string;
   snapshotJson: string;
 }
@@ -72,17 +71,14 @@ export class ProjectStoreUnavailableError extends Error {
   }
 }
 
+export class ProjectConflictError extends Error {}
+
 export class ProjectSnapshotOverwriteRejectedError extends Error {
   readonly code = "project_snapshot_overwrite_rejected";
 }
 
-interface EnsureDefaultProjectOptions {
-  backupExisting: boolean;
-}
-
 interface SnapshotStats {
   bytes: number;
-  storeRecords: number;
   shapeRecords: number;
   assetRecords: number;
   meaningful: boolean;
@@ -112,82 +108,48 @@ function parseSnapshot(snapshotJson: string): unknown | null {
   }
 }
 
-export function ensureDefaultProject(): void {
-  ensureDefaultProjectRow({ backupExisting: true });
-}
 
-function ensureDefaultProjectRow(options: EnsureDefaultProjectOptions): void {
-  const existing = getDefaultProjectRow();
-
-  if (existing) {
-    if (options.backupExisting) {
-      tryWriteProjectSnapshotBackup(existing.snapshotJson, existing.updatedAt);
-    }
-    return;
-  }
-  if (defaultProjectRowExists()) {
-    return;
-  }
-
-  const createdAt = nowIso();
-  db.insert(projects)
-    .values({
-      id: DEFAULT_PROJECT_ID,
-      name: DEFAULT_PROJECT_NAME,
-      snapshotJson: "null",
-      createdAt,
-      updatedAt: createdAt
-    })
-    .run();
-}
-
-export function saveProjectSnapshot(input: ProjectSnapshotInput): ProjectState {
-  ensureDefaultProjectRow({ backupExisting: false });
-
-  const updatedAt = nowIso();
+function ensureDefaultProjectRow(): typeof projects.$inferSelect {
   const current = getDefaultProjectRow();
-  if (current && shouldRejectDestructiveSnapshotSave(current.snapshotJson, input.snapshotJson)) {
+  if (current) return current;
+  const createdAt = nowIso();
+  const row = {
+    id: DEFAULT_PROJECT_ID,
+    name: DEFAULT_PROJECT_NAME,
+    snapshotJson: "null",
+    createdAt,
+    updatedAt: createdAt
+  };
+  db.insert(projects).values(row).onConflictDoNothing().run();
+  return getDefaultProjectRow() ?? row;
+}
+
+export function saveProjectSnapshot(input: ProjectSnapshotInput, minimal: true): string;
+export function saveProjectSnapshot(input: ProjectSnapshotInput): ProjectState;
+export function saveProjectSnapshot(input: ProjectSnapshotInput, minimal = false): ProjectState | string {
+  const current = ensureDefaultProjectRow();
+  const name = input.name ?? current.name;
+  if (minimal && current.snapshotJson === input.snapshotJson && current.name === name) return current.updatedAt;
+  if (input.expectedVersion !== undefined && input.expectedVersion !== current.updatedAt) throw new ProjectConflictError();
+  const updatedAt = new Date(Math.max(Date.now(), (Date.parse(current.updatedAt) || 0) + 1)).toISOString();
+  if (shouldRejectDestructiveSnapshotSave(current.snapshotJson, input.snapshotJson)) {
     throw new ProjectSnapshotOverwriteRejectedError(
       "Refusing to overwrite a non-empty saved canvas with an empty snapshot."
     );
   }
 
+  const result = db.update(projects).set({ name, snapshotJson: input.snapshotJson, updatedAt })
+    .where(and(eq(projects.id, DEFAULT_PROJECT_ID), eq(projects.updatedAt, current.updatedAt))).run();
+  if (!result.changes) throw new ProjectConflictError();
   tryWriteProjectSnapshotBackup(input.snapshotJson, updatedAt);
-
-  db.update(projects)
-    .set({
-      name: input.name ?? current?.name ?? DEFAULT_PROJECT_NAME,
-      snapshotJson: input.snapshotJson,
-      updatedAt
-    })
-    .where(eq(projects.id, DEFAULT_PROJECT_ID))
-    .run();
-
-  return getProjectState();
+  if (minimal) return updatedAt;
+  return { id: current.id, name, snapshot: parseSnapshot(input.snapshotJson), history: getGenerationHistory(), updatedAt };
 }
 
 export function getProjectState(): ProjectState {
-  ensureDefaultProject();
-
-  const project = getDefaultProjectRow();
-
-  if (!project) {
-    return {
-      id: DEFAULT_PROJECT_ID,
-      name: DEFAULT_PROJECT_NAME,
-      snapshot: null,
-      history: getGenerationHistory(),
-      updatedAt: nowIso()
-    };
-  }
-
-  return {
-    id: project.id,
-    name: project.name,
-    snapshot: parseSnapshot(project.snapshotJson),
-    history: getGenerationHistory(),
-    updatedAt: project.updatedAt
-  };
+  const { id, name, snapshotJson, updatedAt } = ensureDefaultProjectRow();
+  tryWriteProjectSnapshotBackup(snapshotJson, updatedAt);
+  return { id, name, snapshot: parseSnapshot(snapshotJson), history: getGenerationHistory(), updatedAt };
 }
 
 export function getGalleryImages(): GalleryResponse {
@@ -228,110 +190,29 @@ export function getGalleryImages(): GalleryResponse {
 }
 
 export function deleteGalleryOutput(outputId: string): boolean {
-  const output = db.select().from(generationOutputs).where(eq(generationOutputs.id, outputId)).get();
-  if (!output) {
-    return false;
-  }
-
-  const result = db.delete(generationOutputs).where(eq(generationOutputs.id, outputId)).run();
-  if (result.changes > 0 && output.assetId) {
-    deleteAssetWhenNoGalleryOutput(output.assetId);
-  }
-  return result.changes > 0;
+  return deleteGalleryOutputs([outputId]).length > 0;
 }
 
 export function deleteGalleryOutputs(outputIds: string[]): string[] {
-  if (outputIds.length === 0) {
-    return [];
-  }
-
-  const deletedOutputIds: string[] = [];
-  for (const outputId of outputIds) {
-    if (deleteGalleryOutput(outputId)) {
-      deletedOutputIds.push(outputId);
-    }
-  }
-
-  return deletedOutputIds;
+  const ids = [...new Set(outputIds)];
+  const deleted = new Set(cleanupAssets({ kind: "gallery", ids }).deletedOutputIds);
+  return ids.filter((id) => deleted.has(id));
 }
 
 export function deleteGalleryOutputsByAssetIds(assetIds: string[]): string[] {
-  if (assetIds.length === 0) {
-    return [];
-  }
-
-  const rows = db
-    .select({
-      outputId: generationOutputs.id
-    })
-    .from(generationOutputs)
-    .where(and(inArray(generationOutputs.assetId, assetIds), eq(generationOutputs.status, "succeeded")))
-    .all();
-
-  return deleteGalleryOutputs(rows.map((row) => row.outputId));
+  return cleanupAssets({ kind: "canvas", ids: assetIds }).deletedOutputIds;
 }
 
 export function deleteUnreferencedAsset(
   assetId: string,
   options: { canvasAssetIds?: string[] } = {}
 ): DeleteUnreferencedAssetResult {
-  const trimmedAssetId = assetId.trim();
-  if (!trimmedAssetId) {
-    return { deleted: false, reason: "not_found" };
-  }
-
-  const asset = db.select().from(assets).where(eq(assets.id, trimmedAssetId)).get();
-  if (!asset) {
-    return { deleted: false, reason: "not_found" };
-  }
-
-  const canvasAssetIds = options.canvasAssetIds
-    ? new Set(options.canvasAssetIds.map(normalizeAssetId).filter((id): id is string => Boolean(id)))
-    : currentProjectCanvasAssetIds();
-  if (canvasAssetIds.has(trimmedAssetId)) {
-    return { deleted: false, reason: "canvas_reference" };
-  }
-
-  if (assetHasDatabaseReferences(trimmedAssetId)) {
-    return { deleted: false, reason: "database_reference" };
-  }
-
-  db.delete(assets).where(eq(assets.id, trimmedAssetId)).run();
-  deleteAssetFile(asset.relativePath);
-  deleteAssetPreviewFiles(trimmedAssetId);
-  return { deleted: true };
+  const { deletedAssetIds, reason } = cleanupAssets({ kind: "orphan", id: assetId.trim(), canvasIds: options.canvasAssetIds });
+  return deletedAssetIds.length ? { deleted: true } : { deleted: false, reason };
 }
 
 export function purgeAssetsOutsideGallery(): GalleryAssetPurgeResult {
-  const retainedAssetIds = new Set(
-    db.select({ assetId: generationOutputs.assetId })
-      .from(generationOutputs)
-      .where(and(eq(generationOutputs.status, "succeeded")))
-      .all()
-      .flatMap((row) => row.assetId ? [row.assetId] : [])
-  );
-  const allAssets = db.select().from(assets).all();
-  const candidates = allAssets.filter((asset) => !retainedAssetIds.has(asset.id));
-  const deletedAssetIds = candidates.map((asset) => asset.id);
-  const retainedPaths = new Set(allAssets.filter((asset) => retainedAssetIds.has(asset.id)).map((asset) => asset.relativePath));
-
-  if (deletedAssetIds.length > 0) {
-    removeAssetsFromProjectSnapshot(deletedAssetIds);
-    for (const asset of candidates) {
-      deleteAssetAndReferences(asset);
-    }
-  }
-  removeMissingDatabaseAssetRecordsFromProjectSnapshot(retainedAssetIds);
-
-  let deletedFileCount = 0;
-  for (const fileName of safeReadDir(runtimePaths.assetsDir)) {
-    const relativePath = `assets/${fileName}`;
-    if (!retainedPaths.has(relativePath)) {
-      rmSync(join(runtimePaths.assetsDir, fileName), { force: true });
-      deletedFileCount += 1;
-    }
-  }
-
+  const { deletedAssetIds, deletedFileCount } = cleanupAssets({ kind: "purge" });
   return { deletedAssetIds, deletedFileCount };
 }
 
@@ -364,15 +245,6 @@ function getDefaultProjectRow(): (typeof projects.$inferSelect) | undefined {
     return db.select().from(projects).where(eq(projects.id, DEFAULT_PROJECT_ID)).get();
   } catch (error) {
     throw new ProjectStoreUnavailableError("Saved project row could not be read.", error);
-  }
-}
-
-function defaultProjectRowExists(): boolean {
-  try {
-    const row = db.select({ id: projects.id }).from(projects).where(eq(projects.id, DEFAULT_PROJECT_ID)).get();
-    return Boolean(row);
-  } catch (error) {
-    throw new ProjectStoreUnavailableError("Saved project row existence could not be checked.", error);
   }
 }
 
@@ -415,7 +287,6 @@ function shouldRejectDestructiveSnapshotSave(currentSnapshotJson: string, nextSn
     current.meaningful &&
     current.bytes >= LARGE_PROJECT_SNAPSHOT_BYTES &&
     next.bytes <= EMPTY_PROJECT_OVERWRITE_BYTES &&
-    next.storeRecords <= EMPTY_PROJECT_STORE_RECORDS &&
     next.shapeRecords === 0 &&
     next.assetRecords === 0
   );
@@ -431,7 +302,6 @@ function snapshotStats(snapshotJson: string): SnapshotStats {
 
   return {
     bytes,
-    storeRecords: keys.length,
     shapeRecords,
     assetRecords,
     meaningful: bytes >= LARGE_PROJECT_SNAPSHOT_BYTES || shapeRecords > 0 || assetRecords > 0
@@ -451,217 +321,6 @@ function snapshotStore(snapshot: unknown): Record<string, unknown> | undefined {
   return isRecord(snapshot.store) ? snapshot.store : undefined;
 }
 
-function currentProjectCanvasAssetIds(): Set<string> {
-  const current = getDefaultProjectRow();
-  const store = current ? snapshotStore(parseSnapshot(current.snapshotJson)) : undefined;
-  return store ? canvasAssetIdsFromStore(store) : new Set();
-}
-
-function canvasAssetIdsFromStore(store: Record<string, unknown>): Set<string> {
-  const assetIds = new Set<string>();
-  for (const [key, value] of Object.entries(store)) {
-    if (!key.startsWith("asset:") || !isRecord(value)) {
-      continue;
-    }
-
-    const props = value.props;
-    if (!isRecord(props)) {
-      continue;
-    }
-
-    const assetId = normalizeAssetId(props.assetId);
-    if (assetId) {
-      assetIds.add(assetId);
-    }
-  }
-
-  return assetIds;
-}
-
-function normalizeAssetId(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function assetHasDatabaseReferences(assetId: string): boolean {
-  const output = db.select({ id: generationOutputs.id }).from(generationOutputs).where(eq(generationOutputs.assetId, assetId)).get();
-  if (output) {
-    return true;
-  }
-
-  const reference = db
-    .select({ id: generationReferenceAssets.generationId })
-    .from(generationReferenceAssets)
-    .where(eq(generationReferenceAssets.assetId, assetId))
-    .get();
-  if (reference) {
-    return true;
-  }
-
-  const legacyReference = db
-    .select({ id: generationRecords.id })
-    .from(generationRecords)
-    .where(eq(generationRecords.referenceAssetId, assetId))
-    .get();
-  return Boolean(legacyReference);
-}
-
-function deleteAssetWhenNoGalleryOutput(assetId: string): void {
-  const hasGalleryOutput = db.select({ id: generationOutputs.id })
-    .from(generationOutputs)
-    .where(and(eq(generationOutputs.assetId, assetId), eq(generationOutputs.status, "succeeded")))
-    .get();
-  if (hasGalleryOutput) {
-    return;
-  }
-
-  const asset = db.select().from(assets).where(eq(assets.id, assetId)).get();
-  if (!asset) {
-    return;
-  }
-
-  removeAssetsFromProjectSnapshot([assetId]);
-  deleteAssetAndReferences(asset);
-}
-
-function deleteAssetAndReferences(asset: typeof assets.$inferSelect): void {
-  db.delete(generationReferenceAssets).where(eq(generationReferenceAssets.assetId, asset.id)).run();
-  db.update(generationRecords).set({ referenceAssetId: null }).where(eq(generationRecords.referenceAssetId, asset.id)).run();
-  db.delete(generationOutputs).where(eq(generationOutputs.assetId, asset.id)).run();
-  db.delete(assets).where(eq(assets.id, asset.id)).run();
-  deleteAssetFile(asset.relativePath);
-  deleteAssetPreviewFiles(asset.id);
-}
-
-function removeAssetsFromProjectSnapshot(assetIds: string[]): void {
-  const current = getDefaultProjectRow();
-  if (!current || assetIds.length === 0) {
-    return;
-  }
-
-  const snapshot = parseSnapshot(current.snapshotJson);
-  const store = snapshotStore(snapshot);
-  if (!store) {
-    return;
-  }
-
-  const tldrawAssetIds = new Set(assetIds.map((assetId) => `asset:${assetId}`));
-  let changed = false;
-  for (const [recordId, record] of Object.entries(store)) {
-    if (tldrawAssetIds.has(recordId)) {
-      delete store[recordId];
-      changed = true;
-      continue;
-    }
-
-    if (!isRecord(record) || record.typeName !== "shape" || record.type !== "image" || !isRecord(record.props)) {
-      continue;
-    }
-
-    if (typeof record.props.assetId === "string" && tldrawAssetIds.has(record.props.assetId)) {
-      delete store[recordId];
-      changed = true;
-    }
-  }
-
-  if (!changed) {
-    return;
-  }
-
-  const updatedAt = nowIso();
-  const snapshotJson = JSON.stringify(snapshot);
-  tryWriteProjectSnapshotBackup(current.snapshotJson, updatedAt);
-  db.update(projects)
-    .set({ snapshotJson, updatedAt })
-    .where(eq(projects.id, DEFAULT_PROJECT_ID))
-    .run();
-}
-
-function removeMissingDatabaseAssetRecordsFromProjectSnapshot(validAssetIds: Set<string>): void {
-  const current = getDefaultProjectRow();
-  if (!current) {
-    return;
-  }
-
-  const snapshot = parseSnapshot(current.snapshotJson);
-  const store = snapshotStore(snapshot);
-  if (!store) {
-    return;
-  }
-
-  const validTldrawAssetIds = new Set([...validAssetIds].map((assetId) => `asset:${assetId}`));
-  let changed = false;
-  for (const [recordId, record] of Object.entries(store)) {
-    if (!isRecord(record)) {
-      continue;
-    }
-
-    if (record.typeName === "asset" && record.type === "image" && recordId.startsWith("asset:") && !validTldrawAssetIds.has(recordId)) {
-      delete store[recordId];
-      changed = true;
-      continue;
-    }
-
-    if (record.typeName === "shape" && record.type === "image" && isRecord(record.props)) {
-      const assetId = record.props.assetId;
-      if (typeof assetId === "string" && assetId.startsWith("asset:") && !validTldrawAssetIds.has(assetId)) {
-        delete store[recordId];
-        changed = true;
-      }
-    }
-  }
-
-  if (!changed) {
-    return;
-  }
-
-  const updatedAt = nowIso();
-  tryWriteProjectSnapshotBackup(current.snapshotJson, updatedAt);
-  db.update(projects)
-    .set({ snapshotJson: JSON.stringify(snapshot), updatedAt })
-    .where(eq(projects.id, DEFAULT_PROJECT_ID))
-    .run();
-}
-
-function deleteAssetFile(relativePathValue: string): void {
-  const filePath = resolve(runtimePaths.dataDir, relativePathValue);
-  if (!isInsideDirectory(filePath, runtimePaths.assetsDir)) {
-    return;
-  }
-
-  rmSync(filePath, { force: true });
-}
-
-function deleteAssetPreviewFiles(assetId: string): void {
-  const prefix = `${safeFileSegment(assetId)}-`;
-  for (const fileName of safeReadDir(runtimePaths.assetPreviewsDir)) {
-    if (fileName.startsWith(prefix) && fileName.endsWith(".webp")) {
-      rmSync(join(runtimePaths.assetPreviewsDir, fileName), { force: true });
-    }
-  }
-}
-
-function safeReadDir(directory: string): string[] {
-  try {
-    return readdirSync(directory);
-  } catch {
-    return [];
-  }
-}
-
-function safeFileSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/gu, "_");
-}
-
-function isInsideDirectory(filePath: string, directory: string): boolean {
-  const localPath = relative(directory, filePath);
-  return Boolean(localPath) && !localPath.startsWith("..") && !isAbsolute(localPath);
-}
-
 function tryWriteProjectSnapshotBackup(snapshotJson: string, updatedAt: string): void {
   try {
     writeProjectSnapshotBackup(snapshotJson, updatedAt);
@@ -677,18 +336,9 @@ function tryWriteProjectSnapshotBackup(snapshotJson: string, updatedAt: string):
 }
 
 function writeProjectSnapshotBackup(snapshotJson: string, updatedAt: string): void {
-  const stats = snapshotStats(snapshotJson);
-  if (!stats.meaningful) {
-    return;
-  }
-
+  if (shouldDelayProjectSnapshotBackup() || !snapshotStats(snapshotJson).meaningful) return;
   const hash = createHash("sha256").update(snapshotJson).digest("hex");
-  if (backupExists(hash)) {
-    return;
-  }
-  if (shouldDelayProjectSnapshotBackup()) {
-    return;
-  }
+  if (backupExists(hash)) return;
 
   const timestamp = safeTimestamp(updatedAt);
   const hashPrefix = hash.slice(0, 16);
@@ -776,104 +426,4 @@ function safeTimestamp(value: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function readGenerationHistory(): ApiGenerationRecord[] {
-  const records = db.select().from(generationRecords).orderBy(desc(generationRecords.createdAt)).limit(20).all();
-  if (records.length === 0) {
-    return [];
-  }
-
-  const generationIds = records.map((record) => record.id);
-  const outputs = db
-    .select()
-    .from(generationOutputs)
-    .where(inArray(generationOutputs.generationId, generationIds))
-    .orderBy(generationOutputs.createdAt)
-    .all();
-  const referenceRows = db
-    .select()
-    .from(generationReferenceAssets)
-    .where(inArray(generationReferenceAssets.generationId, generationIds))
-    .all()
-    .sort((left, right) =>
-      left.generationId === right.generationId
-        ? left.position - right.position
-        : left.generationId.localeCompare(right.generationId)
-    );
-
-  const assetIds = outputs.flatMap((output) => (output.assetId ? [output.assetId] : []));
-  const assetRows =
-    assetIds.length > 0 ? db.select().from(assets).where(inArray(assets.id, assetIds)).all() : [];
-  const assetById = new Map(assetRows.map((asset) => [asset.id, asset]));
-
-  const outputsByGenerationId = new Map<string, typeof outputs>();
-  for (const output of outputs) {
-    const existing = outputsByGenerationId.get(output.generationId) ?? [];
-    existing.push(output);
-    outputsByGenerationId.set(output.generationId, existing);
-  }
-  const referenceAssetIdsByGenerationId = new Map<string, string[]>();
-  for (const referenceRow of referenceRows) {
-    const existing = referenceAssetIdsByGenerationId.get(referenceRow.generationId) ?? [];
-    existing.push(referenceRow.assetId);
-    referenceAssetIdsByGenerationId.set(referenceRow.generationId, existing);
-  }
-
-  return records.map((record) => {
-    const mappedOutputs = (outputsByGenerationId.get(record.id) ?? []).map((output) => ({
-      id: output.id,
-      status: output.status as OutputStatus,
-      asset: output.assetId ? toGeneratedAsset(assetById.get(output.assetId)) : undefined,
-      error: output.error ?? undefined
-    }));
-
-    return {
-      id: record.id,
-      mode: record.mode as ImageMode,
-      prompt: record.prompt,
-      effectivePrompt: record.effectivePrompt,
-      presetId: record.presetId,
-      size: {
-        width: record.width,
-        height: record.height
-      },
-      quality: record.quality as ImageQuality,
-      model: record.model ?? undefined,
-      providerSourceId: record.providerSourceId ?? undefined,
-      providerLabel: record.providerLabel ?? undefined,
-      outputFormat: record.outputFormat as OutputFormat,
-      count: record.count,
-      status: record.status as GenerationStatus,
-      error: record.error ?? undefined,
-      referenceAssetIds: referenceAssetIdsByGenerationId.get(record.id) ?? (record.referenceAssetId ? [record.referenceAssetId] : undefined),
-      referenceAssetId: record.referenceAssetId ?? undefined,
-      createdAt: record.createdAt,
-      outputs: mappedOutputs
-    };
-  });
-}
-
-function toGeneratedAsset(asset: (typeof assets.$inferSelect) | undefined): GeneratedAsset | undefined {
-  if (!asset) {
-    return undefined;
-  }
-
-  return {
-    id: asset.id,
-    url: `/api/assets/${asset.id}`,
-    fileName: asset.fileName,
-    mimeType: asset.mimeType,
-    width: asset.width,
-    height: asset.height,
-    cloud:
-      (asset.cloudProvider === "cos" || asset.cloudProvider === "s3") && (asset.cloudStatus === "uploaded" || asset.cloudStatus === "failed")
-        ? {
-            provider: asset.cloudProvider,
-            status: asset.cloudStatus,
-            lastError: asset.cloudError ?? undefined,
-            uploadedAt: asset.cloudUploadedAt ?? undefined
-          }
-        : undefined
-  };
 }

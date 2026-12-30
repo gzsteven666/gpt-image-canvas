@@ -126,7 +126,16 @@ export class GenerationPlaceholderShapeUtil extends BaseBoxShapeUtil<GenerationP
   }
 
   override component(shape: GenerationPlaceholderShape) {
-    return <GenerationPlaceholderContent shape={shape} />;
+    return (
+      <>
+        <GenerationPlaceholderContent shape={shape} />
+        {typeof shape.meta.comparison === "string" && (
+          <div className="comparison-caption" style={{ width: shape.props.w, top: shape.props.h + 4 }}>
+            {shape.meta.comparison}
+          </div>
+        )}
+      </>
+    );
   }
 
   override indicator(shape: GenerationPlaceholderShape) {

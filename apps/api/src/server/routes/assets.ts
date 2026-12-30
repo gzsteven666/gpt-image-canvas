@@ -37,7 +37,7 @@ export function registerAssetRoutes(app: Hono): void {
     return new Response(new Uint8Array(preview.bytes), {
       status: 200,
       headers: {
-        "Cache-Control": "private, max-age=31536000, immutable",
+        "Cache-Control": "private, no-cache",
         "Content-Disposition": `inline; filename="${downloadFileName(c.req.param("id"))}-${preview.width}.webp"`,
         "Content-Type": "image/webp"
       }

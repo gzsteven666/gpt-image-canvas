@@ -4,6 +4,7 @@ import {
   MAX_REFERENCE_IMAGES,
   OUTPUT_FORMATS,
   PROVIDER_SOURCE_IDS,
+  MAX_CUSTOM_PROVIDERS,
   SIZE_PRESETS,
   STYLE_PRESETS,
   composePrompt,
@@ -21,8 +22,8 @@ import {
   type SaveStorageConfigRequest,
   type StylePresetId
 } from "../../domain/contracts.js";
-import { getStoredAssetFile } from "../../domain/generation/image-generation.js";
-import { isProviderSourceOrder } from "../../domain/providers/provider-config.js";
+import { getStoredAssetFile, readStoredAsset } from "../../domain/generation/image-generation.js";
+import { isCustomId, isProviderSourceId, isProviderSourceOrder } from "../../domain/providers/provider-config.js";
 import type { EditImageProviderInput, ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
 import { errorResponse, type ErrorResponseBody, type ParseResult } from "./errors.js";
 
@@ -97,8 +98,9 @@ export function parseCodexPollPayload(input: unknown): ParseResult<{ deviceAuthI
   };
 }
 
-export function parseEditPayload(input: unknown): ParseResult<EditImageProviderInput> {
-  const base = parseBaseImagePayload(input);
+export async function parseEditPayload(
+  input: unknown, base = parseBaseImagePayload(input)
+): Promise<ParseResult<EditImageProviderInput>> {
   if (!base.ok) {
     return base;
   }
@@ -108,6 +110,28 @@ export function parseEditPayload(input: unknown): ParseResult<EditImageProviderI
       ok: false,
       error: errorResponse("unsupported_provider_behavior", "编辑图像需要提供 1-3 张参考图像。")
     };
+  }
+
+  if (input.referenceImages === undefined && input.referenceImage === undefined && (input.referenceAssetIds || input.referenceAssetId)) {
+    const ids = parseReferenceAssetIds(input);
+    if (!ids.ok) return ids;
+    if (!ids.value.length) return { ok: false, error: errorResponse("invalid_request", "缺少参考图像。") };
+    const referenceImages: ReferenceImageInput[] = [];
+    for (const id of ids.value) {
+      const asset = await readStoredAsset(id);
+      if (!asset) return { ok: false, error: errorResponse("invalid_request", "找不到已保存的参考图像。") };
+      if (asset.bytes.length > 50 * 1024 * 1024 || !/^image\/(?:png|jpe?g|webp)$/i.test(asset.file.mimeType)) {
+        return { ok: false, error: errorResponse("invalid_request", "参考图像格式或大小不受支持。") };
+      }
+      referenceImages.push({
+        dataUrl: `data:${asset.file.mimeType};base64,${asset.bytes.toString("base64")}`,
+        fileName: asset.file.fileName
+      });
+    }
+    return { ok: true, value: {
+      ...base.value, referenceImages, referenceImage: referenceImages[0],
+      referenceAssetIds: ids.value, referenceAssetId: ids.value[0]
+    } };
   }
 
   const referenceImages = parseReferenceImages(input);
@@ -192,7 +216,7 @@ function parseReferenceImages(input: Record<string, unknown>): ParseResult<Refer
   };
 }
 
-function parseReferenceAssetIds(input: Record<string, unknown>, referenceImageCount: number): ParseResult<string[]> {
+function parseReferenceAssetIds(input: Record<string, unknown>, referenceImageCount?: number): ParseResult<string[]> {
   const legacyReferenceAssetId = parseOptionalString(input.referenceAssetId);
   const rawReferenceAssetIds = Array.isArray(input.referenceAssetIds)
     ? input.referenceAssetIds
@@ -202,7 +226,7 @@ function parseReferenceAssetIds(input: Record<string, unknown>, referenceImageCo
 
   if (
     rawReferenceAssetIds.length > MAX_REFERENCE_IMAGES ||
-    (rawReferenceAssetIds.length > 0 && rawReferenceAssetIds.length !== referenceImageCount)
+    (referenceImageCount !== undefined && rawReferenceAssetIds.length > 0 && rawReferenceAssetIds.length !== referenceImageCount)
   ) {
     return {
       ok: false,
@@ -388,27 +412,48 @@ export function parseProviderConfigPayload(input: unknown): ParseResult<SaveProv
     return sourceOrder;
   }
 
-  if (input.localOpenAI === undefined) {
-    return {
-      ok: true,
-      value: {
-        sourceOrder: sourceOrder.value
-      }
-    };
+  const value: SaveProviderConfigRequest = { sourceOrder: sourceOrder.value };
+  if (input.localOpenAI !== undefined) {
+    const local = parseLocalOpenAIProviderConfig(input.localOpenAI);
+    if (!local.ok) return local;
+    value.localOpenAI = local.value;
   }
-
-  const localOpenAI = parseLocalOpenAIProviderConfig(input.localOpenAI);
-  if (!localOpenAI.ok) {
-    return localOpenAI;
-  }
-
-  return {
-    ok: true,
-    value: {
-      sourceOrder: sourceOrder.value,
-      localOpenAI: localOpenAI.value
+  if (input.removedProviderIds !== undefined) {
+    const removed = input.removedProviderIds;
+    if (!Array.isArray(removed) || removed.length > MAX_CUSTOM_PROVIDERS || !removed.every(isCustomId)) {
+      return { ok: false, error: errorResponse("invalid_provider_config", "Invalid providers to remove.") };
     }
-  };
+    value.removedProviderIds = removed;
+  }
+  if (input.customProviders !== undefined) {
+    if (!Array.isArray(input.customProviders) || input.customProviders.length > MAX_CUSTOM_PROVIDERS) {
+      return { ok: false, error: errorResponse("invalid_provider_config", "Invalid custom provider list.") };
+    }
+    value.customProviders = [];
+    for (const item of input.customProviders) {
+      if (!isRecord(item) || !isCustomId(item.id) || typeof item.label !== "string" ||
+          !item.label.trim() || item.label.trim().length > 64) {
+        return { ok: false, error: errorResponse("invalid_provider_config", "Invalid custom provider ID or name.") };
+      }
+      const parsed = parseLocalOpenAIProviderConfig(item);
+      if (!parsed.ok) return parsed;
+      const { baseUrl, model } = parsed.value;
+      if (!baseUrl || !validProviderUrl(baseUrl) || !isImageModel(model?.trim())) {
+        return { ok: false, error: errorResponse("invalid_provider_config", "Invalid custom provider URL or model.") };
+      }
+      value.customProviders.push({ ...parsed.value, id: item.id, label: item.label.trim() });
+    }
+  }
+  return { ok: true, value };
+}
+
+function validProviderUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
 }
 
 function parseProviderSourceOrderPayload(input: unknown): ParseResult<ProviderSourceId[]> {
@@ -520,7 +565,7 @@ function parseBaseImagePayload(input: unknown): ParseResult<ImageProviderInput> 
     return size;
   }
 
-  if (input.providerSourceId !== undefined && !["env-openai", "local-openai", "codex"].includes(input.providerSourceId as string)) {
+  if (input.providerSourceId !== undefined && !isProviderSourceId(input.providerSourceId)) {
     return { ok: false, error: errorResponse("invalid_provider", "Unknown image provider.") };
   }
 
@@ -706,7 +751,7 @@ function parseCount(value: unknown): ParseResult<GenerationCount> {
 
   return {
     ok: false,
-    error: errorResponse("invalid_request", "生成数量只能是 1、2、4、8 或 16。")
+    error: errorResponse("invalid_request", "生成数量必须是 1 到 16 之间的整数。")
   };
 }
 
@@ -733,13 +778,6 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function errorToMessage(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-
-  return "Request failed.";
-}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) {

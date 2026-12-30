@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rm, readFile, writeFile } from "node:fs/promises";
+import { link, rm, readFile, writeFile } from "node:fs/promises";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import COS from "cos-nodejs-sdk-v5";
 
@@ -71,6 +71,16 @@ export class LocalAssetStorageAdapter implements AssetStorageAdapter<LocalAssetP
   async putObject(input: LocalAssetPutInput): Promise<AssetStoragePutResult> {
     await writeFile(input.filePath, input.bytes);
     return {};
+  }
+
+  async restoreObject(input: LocalAssetPutInput): Promise<void> {
+    const temp = input.filePath + "." + randomUUID() + ".tmp";
+    try {
+      await writeFile(temp, input.bytes, { flag: "wx" });
+      await link(temp, input.filePath);
+    } finally {
+      await rm(temp, { force: true });
+    }
   }
 
   async getObject(location: LocalAssetLocation): Promise<Buffer> {

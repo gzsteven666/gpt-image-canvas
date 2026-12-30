@@ -56,7 +56,7 @@ export function createCodexResponsesRequestBody(
   input: ResponsesImageInput,
   options: CodexResponsesRequestBodyOptions = {}
 ): Record<string, unknown> {
-  const imageModel = options.imageModel ?? getConfiguredImageModel();
+  const imageModel = input.model ?? options.imageModel ?? getConfiguredImageModel();
   const tool: ResponsesImageTool = {
     type: "image_generation",
     model: imageModel,
@@ -200,7 +200,7 @@ class CodexResponsesImageProvider implements ImageProvider {
       }
 
       return {
-        model: this.config.imageModel,
+        model: input.model ?? this.config.imageModel,
         size: input.sizeApiValue,
         images: images.map((image) => ({
           b64Json: image
@@ -312,7 +312,7 @@ async function codexHttpProviderErrorFromResponse(response: Response): Promise<P
 
   const detail = sanitizeCodexErrorDetail(await readCodexErrorDetail(response));
   const suffix = detail ? `: ${detail}` : "";
-  return new ProviderError("upstream_failure", `Codex image service request failed (HTTP ${status})${suffix}`, providerHttpStatus(status));
+  return new ProviderError("upstream_failure", `Codex image service request failed (HTTP ${status})${suffix}`, providerHttpStatus(status), response.headers);
 }
 
 async function readCodexErrorDetail(response: Response): Promise<string | undefined> {
@@ -349,14 +349,6 @@ function sanitizeCodexErrorDetail(value: string | undefined): string | undefined
     .slice(0, 500);
 
   return sanitized || undefined;
-}
-
-function codexHttpProviderError(status: number): ProviderError {
-  if (status === 401 || status === 403) {
-    return new ProviderError("upstream_failure", "Codex 图像服务认证失败，请重新登录 Codex。", status);
-  }
-
-  return new ProviderError("upstream_failure", `Codex 图像服务请求失败（HTTP ${status}）。`, providerHttpStatus(status));
 }
 
 function fetchFailureToProviderError(error: unknown): ProviderError | Error {

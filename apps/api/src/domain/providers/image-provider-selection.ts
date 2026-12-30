@@ -13,8 +13,8 @@ import {
   type ImageProvider
 } from "../../infrastructure/providers/image-provider.js";
 import {
-  getEnvironmentOpenAIImageProviderConfig,
-  getLocalOpenAIImageProviderConfig,
+  getSourceConfig,
+  isProviderSourceId,
   getProviderSourceOrder,
   providerDisplayName
 } from "./provider-config.js";
@@ -58,31 +58,13 @@ export async function selectConfiguredImageProviderSource(
   signal?: AbortSignal,
   requestedSourceId?: string
 ): Promise<ConfiguredImageProviderSelection | undefined> {
-  if (requestedSourceId && !["env-openai", "local-openai", "codex"].includes(requestedSourceId)) {
+  if (requestedSourceId && !isProviderSourceId(requestedSourceId)) {
     throw new ProviderError("missing_provider", "Unknown image provider.", 400);
   }
   for (const sourceId of requestedSourceId ? [requestedSourceId as ProviderSourceId] : getProviderSourceOrder()) {
-    if (sourceId === "env-openai") {
-      const openAIConfig = getEnvironmentOpenAIImageProviderConfig();
-      if (openAIConfig) {
-        return {
-          sourceId,
-          provider: "openai",
-          openAIConfig
-        };
-      }
-      continue;
-    }
-
-    if (sourceId === "local-openai") {
-      const openAIConfig = getLocalOpenAIImageProviderConfig();
-      if (openAIConfig) {
-        return {
-          sourceId,
-          provider: "openai",
-          openAIConfig
-        };
-      }
+    if (sourceId !== "codex") {
+      const openAIConfig = getSourceConfig(sourceId);
+      if (openAIConfig) return { sourceId, provider: "openai", openAIConfig };
       continue;
     }
 

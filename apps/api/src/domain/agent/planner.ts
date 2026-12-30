@@ -13,6 +13,7 @@ import {
   GENERATION_PLAN_SCHEMA_VERSION,
   IMAGE_QUALITIES,
   isImageModel,
+  isProviderSourceId,
   MAX_AGENT_SELECTED_REFERENCES,
   MAX_GENERATION_JOB_REFERENCES,
   MAX_GENERATION_PLAN_IMAGES,
@@ -670,7 +671,7 @@ function createAgentChatModel(
   const modelKwargs = agentModelKwargsForConfig(config, plannerOptions);
   const model = new ChatOpenAI({
     apiKey: config.apiKey,
-    configuration: config.baseUrl ? { baseURL: config.baseUrl } : undefined,
+    configuration: { baseURL: config.baseUrl || "https://api.openai.com/v1" },
     maxRetries: 1,
     model: config.model,
     modelKwargs,
@@ -967,6 +968,9 @@ export function parseGenerationPlanDefaults(input: unknown): GenerationPlanDefau
   if (input.model !== undefined && !isImageModel(input.model)) {
     return { ok: false, code: "invalid_plan_defaults", message: "Invalid image model." };
   }
+  if (input.providerSourceId !== undefined && !isProviderSourceId(input.providerSourceId)) {
+    return { ok: false, code: "invalid_plan_defaults", message: "Invalid image provider." };
+  }
   const sizeValidation = validateSceneImageSize({ size });
   if (!sizeValidation.ok) {
     return {
@@ -986,6 +990,7 @@ export function parseGenerationPlanDefaults(input: unknown): GenerationPlanDefau
     defaults: {
       size: sizeValidation.size,
       model: input.model as string | undefined,
+      providerSourceId: input.providerSourceId,
       quality,
       outputFormat,
       count,
@@ -1071,9 +1076,10 @@ export function buildPlannerUserMessage(input: {
   const selectedReferenceIntent = selectedReferenceEditIntent(input.userText, input.selectedReferences.length);
   const contextSummary = formatConversationContextSummary(input.conversationContext);
   const clarificationSummary = formatClarificationFollowUpSummary(input.userText, input.conversationContext);
+  const { size, quality, outputFormat, count, stylePresetId } = input.defaults;
   const text = [
     `User request:\n${input.userText.trim()}`,
-    `Current Agent defaults:\n${JSON.stringify(input.defaults)}`,
+    `Current Agent defaults:\n${JSON.stringify({ size, quality, outputFormat, count, stylePresetId })}`,
     `supportsVision: ${input.supportsVision ? "true" : "false"}`,
     contextSummary,
     clarificationSummary,
@@ -2059,6 +2065,7 @@ function parsePlanDefaultsFromPlan(
   return {
     size: sizeValidation.ok ? sizeValidation.size : fallback.size,
     model: fallback.model,
+    providerSourceId: fallback.providerSourceId,
     quality: quality ?? fallback.quality,
     outputFormat: outputFormat ?? fallback.outputFormat,
     count: count ?? fallback.count,

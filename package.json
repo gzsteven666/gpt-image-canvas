@@ -14,6 +14,7 @@
     "web:dev": "pnpm --filter @gpt-image-canvas/web dev",
     "build": "pnpm --filter @gpt-image-canvas/shared build && pnpm --filter @gpt-image-canvas/web build && pnpm --filter @gpt-image-canvas/api build",
     "typecheck": "pnpm --filter @gpt-image-canvas/shared typecheck && pnpm --filter @gpt-image-canvas/web typecheck && pnpm --filter @gpt-image-canvas/api typecheck",
+    "test": "pnpm --filter @gpt-image-canvas/shared build && pnpm --filter @gpt-image-canvas/api build && node --test \"tests/*.test.mjs\"",
     "start": "pnpm --filter @gpt-image-canvas/api start"
   },
   "devDependencies": {

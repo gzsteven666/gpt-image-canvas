@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { serve } from "@hono/node-server";
 import { closeAllAgentSessions } from "./domain/agent/websocket-session.js";
+import { shutdownGenerationTaskManager } from "./domain/generation/generation-tasks.js";
 import { closeDatabase } from "./infrastructure/database.js";
 import { serverConfig } from "./infrastructure/runtime.js";
 import { agentWebSocketServer, app } from "./server/app.js";
@@ -25,11 +26,16 @@ if (isMainModule()) {
     }
   );
 
-  const shutdown = (): void => {
+  let closing = false;
+  const shutdown = async (): Promise<void> => {
+    if (closing) return;
+    closing = true;
+    const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
+    const drained = shutdownGenerationTaskManager();
     closeAllAgentSessions("server_shutdown");
     agentWebSocketServer.close();
+    await Promise.all([stopped, drained]);
     closeDatabase();
-    server.close();
   };
 
   process.once("SIGINT", shutdown);

@@ -1,19 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import sharp from "sharp";
 import type {
   AssetMetadataResponse,
   GeneratedAsset,
-  GeneratedAssetCloudInfo,
-  GenerationOutput,
   GenerationRecord,
   GenerationResponse,
   GenerationStatus,
-  ImageMode,
-  ImageQuality,
   ImageSize,
-  OutputStatus,
   OutputFormat,
   ReferenceImageInput
 } from "../contracts.js";
@@ -23,7 +18,8 @@ import {
   type EditImageProviderInput,
   type ImageProvider,
   type ImageProviderInput,
-  type ProviderImage
+  type ProviderImage,
+  type ProviderResult
 } from "../../infrastructure/providers/image-provider.js";
 import {
   CosAssetStorageAdapter,
@@ -37,14 +33,21 @@ import {
 import { runtimePaths } from "../../infrastructure/runtime.js";
 import { assets, generationOutputs, generationRecords, generationReferenceAssets } from "../../infrastructure/schema.js";
 import { getActiveCloudStorageConfig } from "../storage/storage-config.js";
+import { closeGenerationQueue, queueShutdown, recoverInterruptedGenerations, requestImage } from "./generation-queue.js";
+import { readGenerationRecord, toGeneratedAsset } from "./records.js";
 
-const BATCH_CONCURRENCY = 2;
 const MAX_REFERENCE_IMAGE_BYTES = 50 * 1024 * 1024;
 const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
-const TRANSIENT_PROVIDER_RETRY_DELAYS_MS = [1500, 4000] as const;
 const INTERRUPTED_GENERATION_ERROR = "Generation was interrupted by an API restart. Rerun it from history.";
 const CANCELLED_GENERATION_ERROR = "This generation was cancelled.";
 const localAssetStorage = new LocalAssetStorageAdapter();
+const active = new Map<string, AbortController>();
+const inFlight = new Set<Promise<unknown>>();
+
+function track<T>(work: Promise<T>): Promise<T> {
+  inFlight.add(work);
+  return work.finally(() => inFlight.delete(work));
+}
 
 export interface StoredAssetFile {
   id: string;
@@ -54,33 +57,6 @@ export interface StoredAssetFile {
   cloud?: StoredCloudAssetLocation;
 }
 
-interface BatchOutputResult {
-  model?: string;
-  id: string;
-  status: "succeeded" | "failed";
-  asset?: GeneratedAsset;
-  cloudStorage?: AssetCloudStorageRecord;
-  error?: string;
-}
-
-interface SavedProviderImage {
-  asset: GeneratedAsset;
-  cloudStorage?: AssetCloudStorageRecord;
-}
-
-interface AssetCloudStorageRecord {
-  provider: "cos" | "s3";
-  bucket: string;
-  region: string;
-  objectKey: string;
-  status: "uploaded" | "failed";
-  endpoint?: string;
-  forcePathStyle?: boolean;
-  error?: string;
-  uploadedAt?: string;
-  etag?: string;
-  requestId?: string;
-}
 
 type StoredCloudAssetLocation =
   | ({
@@ -90,11 +66,7 @@ type StoredCloudAssetLocation =
       provider: "s3";
     } & S3AssetLocation);
 
-type PersistedGenerationInput = ImageProviderInput & {
-  mode: "generate" | "edit";
-  referenceAssetIds?: string[];
-  referenceAssetId?: string;
-};
+type GenerationInput = ImageProviderInput | EditImageProviderInput;
 
 const mimeTypes: Record<OutputFormat, string> = {
   jpeg: "image/jpeg",
@@ -102,167 +74,126 @@ const mimeTypes: Record<OutputFormat, string> = {
   webp: "image/webp"
 };
 
-export async function runTextToImageGeneration(input: ImageProviderInput, provider: ImageProvider, signal?: AbortSignal): Promise<GenerationResponse> {
-  input = { ...input, providerSourceId: provider.providerSourceId, providerLabel: provider.providerLabel };
-  const outputs = await mapWithConcurrency(
-    Array.from({ length: input.count }, (_, index) => index),
-    BATCH_CONCURRENCY,
-    async () => generateSingleOutput(input, provider, signal)
-  );
-
-  const record = saveCompletedGenerationRecord(
-    randomUUID(),
-    {
-      ...input,
-      mode: "generate"
-    },
-    outputs
-  );
-
-  return {
-    record
-  };
-}
-
-export async function runReferenceImageGeneration(
-  input: EditImageProviderInput,
-  provider: ImageProvider,
-  signal?: AbortSignal
-): Promise<GenerationResponse> {
-  input = { ...input, providerSourceId: provider.providerSourceId, providerLabel: provider.providerLabel };
-  const referenceAssetIds = await ensureReferenceAssetIds(input);
-  const inputWithReferenceAssets: EditImageProviderInput = {
-    ...input,
-    referenceAssetIds,
-    referenceAssetId: referenceAssetIds[0]
-  };
-
-  const outputs = await mapWithConcurrency(
-    Array.from({ length: inputWithReferenceAssets.count }, (_, index) => index),
-    BATCH_CONCURRENCY,
-    async () => editSingleOutput(inputWithReferenceAssets, provider, signal)
-  );
-
-  const record = saveCompletedGenerationRecord(
-    randomUUID(),
-    {
-      ...inputWithReferenceAssets,
-      mode: "edit"
-    },
-    outputs
-  );
-
-  return {
-    record
-  };
-}
+export { readGenerationRecord as getGenerationRecord };
 
 export function createRunningTextToImageGeneration(input: ImageProviderInput): GenerationRecord {
-  return createRunningGenerationRecord({
-    ...input,
-    mode: "generate"
+  queueShutdown.throwIfAborted();
+  return createGenerationRecord(input, "running");
+}
+
+export async function createRunningReferenceImageGeneration(input: EditImageProviderInput) {
+  input = await prepareReferences(input);
+  queueShutdown.throwIfAborted();
+  return { record: createGenerationRecord(input, "running"), input };
+}
+
+export async function beginGeneration(input: GenerationInput, provider: ImageProvider, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if ("referenceImages" in input) input = await prepareReferences(input);
+  queueShutdown.throwIfAborted();
+  signal?.throwIfAborted();
+  input = { ...input, providerSourceId: provider.providerSourceId, providerLabel: provider.providerLabel };
+  const record = createGenerationRecord(input, "pending");
+  return { record, completion: track(executeGeneration(record, input, provider, signal)) };
+}
+
+async function runGeneration(input: GenerationInput, provider: ImageProvider, signal?: AbortSignal): Promise<GenerationResponse> {
+  const task = await beginGeneration(input, provider, signal);
+  const record = await task.completion;
+  signal?.throwIfAborted();
+  if (record.status === "cancelled") throw new DOMException(CANCELLED_GENERATION_ERROR, "AbortError");
+  return { record };
+}
+
+export { runGeneration as runTextToImageGeneration, runGeneration as runReferenceImageGeneration };
+export { finishGeneration as finishTextToImageGeneration, finishGeneration as finishReferenceImageGeneration };
+
+async function finishGeneration(id: string, input: GenerationInput, provider: ImageProvider, signal?: AbortSignal): Promise<GenerationRecord> {
+  queueShutdown.throwIfAborted();
+  const record = readGenerationRecord(id);
+  if (!record) throw new Error("Generation record not found.");
+  return track(executeGeneration(record, input, provider, signal));
+}
+
+async function executeGeneration(
+  record: GenerationRecord,
+  input: GenerationInput,
+  provider: ImageProvider,
+  parent?: AbortSignal
+): Promise<GenerationRecord> {
+  const { id } = record;
+  if (active.has(id) || (record.status !== "pending" && record.status !== "running")) return record;
+
+  const controller = new AbortController();
+  active.set(id, controller);
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+  const single = { ...input, count: 1 };
+  const request = () => requestImage(id, provider, signal, () => {
+    if (!record.startedAt) {
+      record.status = "running";
+      record.startedAt = new Date().toISOString();
+      db.update(generationRecords).set({ status: "running", startedAt: record.startedAt })
+        .where(and(eq(generationRecords.id, id), eq(generationRecords.status, "pending"))).run();
+    }
+    return "referenceImages" in single ? provider.edit(single, signal) : provider.generate(single, signal);
   });
-}
 
-export async function createRunningReferenceImageGeneration(
-  input: EditImageProviderInput
-): Promise<{ record: GenerationRecord; input: EditImageProviderInput }> {
-  const referenceAssetIds = await ensureReferenceAssetIds(input);
-  const inputWithReferenceAssets: EditImageProviderInput = {
-    ...input,
-    referenceAssetIds,
-    referenceAssetId: referenceAssetIds[0]
-  };
-
-  return {
-    record: createRunningGenerationRecord({
-      ...inputWithReferenceAssets,
-      mode: "edit"
-    }),
-    input: inputWithReferenceAssets
-  };
-}
-
-export async function finishTextToImageGeneration(
-  generationId: string,
-  input: ImageProviderInput,
-  provider: ImageProvider,
-  signal?: AbortSignal
-): Promise<GenerationRecord> {
-  const outputs = await mapWithConcurrency(
-    Array.from({ length: input.count }, (_, index) => index),
-    BATCH_CONCURRENCY,
-    async () => generateSingleOutput(input, provider, signal)
+  const jobs = Array.from({ length: record.count }, (_, index) =>
+    generateOutput(id, index, input.outputFormat, request, signal)
   );
-  throwIfAborted(signal);
-
-  return completeGenerationRecord(
-    generationId,
-    {
-      ...input,
-      mode: "generate"
-    },
-    outputs
-  );
+  try {
+    const outputs = await Promise.all(jobs);
+    signal.throwIfAborted();
+    const failures = outputs.filter((output) => !output.assetId).length;
+    const status = failures === 0 ? "succeeded" : failures === outputs.length ? "failed" : "partial";
+    const model = outputs.find((output) => output.model)?.model ?? input.model;
+    return completeRecord(id, status, failures ? `${failures} images failed.` : undefined, model);
+  } catch (error) {
+    const cancelled = signal.aborted;
+    controller.abort();
+    await Promise.allSettled(jobs);
+    queueShutdown.throwIfAborted();
+    if (cancelled) return completeRecord(id, "cancelled", CANCELLED_GENERATION_ERROR);
+    return completeRecord(id, "failed", errorToMessage(error));
+  } finally {
+    active.delete(id);
+  }
 }
 
-export async function finishReferenceImageGeneration(
-  generationId: string,
-  input: EditImageProviderInput,
-  provider: ImageProvider,
-  signal?: AbortSignal
-): Promise<GenerationRecord> {
-  const outputs = await mapWithConcurrency(
-    Array.from({ length: input.count }, (_, index) => index),
-    BATCH_CONCURRENCY,
-    async () => editSingleOutput(input, provider, signal)
-  );
-  throwIfAborted(signal);
-
-  return completeGenerationRecord(
-    generationId,
-    {
-      ...input,
-      mode: "edit"
-    },
-    outputs
-  );
-}
-
-export function getGenerationRecord(generationId: string): GenerationRecord | undefined {
-  return readGenerationRecord(generationId);
-}
-
-export function cancelGenerationRecord(generationId: string): GenerationRecord | undefined {
-  return updateGenerationRecordStatus(generationId, "cancelled", CANCELLED_GENERATION_ERROR);
-}
-
-export function failGenerationRecord(generationId: string, error: string): GenerationRecord | undefined {
-  return updateGenerationRecordStatus(generationId, "failed", sanitizeGenerationErrorMessage(error));
+export function cancelGenerationRecord(id: string): GenerationRecord | undefined {
+  active.get(id)?.abort();
+  return completeRecord(id, "cancelled", CANCELLED_GENERATION_ERROR);
 }
 
 export function markInterruptedGenerationRecordsFailed(): void {
-  db.update(generationRecords)
-    .set({
-      status: "failed",
-      error: INTERRUPTED_GENERATION_ERROR
-    })
-    .where(inArray(generationRecords.status, ["pending", "running"]))
-    .run();
+  for (const controller of active.values()) controller.abort();
+  recoverInterruptedGenerations(INTERRUPTED_GENERATION_ERROR);
 }
 
-async function ensureReferenceAssetIds(input: EditImageProviderInput): Promise<string[]> {
-  return Promise.all(
+let draining: Promise<void> | undefined;
+
+export function shutdownGenerationTaskManager(): Promise<void> {
+  if (draining) return draining;
+  closeGenerationQueue();
+  for (const controller of active.values()) controller.abort();
+  draining = Promise.allSettled(inFlight).then(markInterruptedGenerationRecordsFailed);
+  return draining;
+}
+
+async function prepareReferences(input: EditImageProviderInput): Promise<EditImageProviderInput> {
+  queueShutdown.throwIfAborted();
+  const referenceAssetIds = await Promise.all(
     input.referenceImages.map(async (referenceImage, index) => {
       const existingAssetId = persistedReferenceAssetId(input.referenceAssetIds?.[index]);
       if (existingAssetId) {
         return existingAssetId;
       }
 
-      const savedReferenceAsset = await saveReferenceImageInput(referenceImage);
+      const savedReferenceAsset = await track(saveReferenceImageInput(referenceImage));
       return savedReferenceAsset.id;
     })
   );
+  return { ...input, referenceAssetIds, referenceAssetId: referenceAssetIds[0] };
 }
 
 function persistedReferenceAssetId(assetId: string | undefined): string | undefined {
@@ -301,14 +232,7 @@ export async function saveReferenceImageInput(input: ReferenceImageInput): Promi
   const assetId = stableUploadedAssetId(parsed.bytes);
   const existingAsset = db.select().from(assets).where(eq(assets.id, assetId)).get();
   if (existingAsset) {
-    return {
-      id: existingAsset.id,
-      url: `/api/assets/${existingAsset.id}`,
-      fileName: existingAsset.fileName,
-      mimeType: existingAsset.mimeType,
-      width: existingAsset.width,
-      height: existingAsset.height
-    };
+    return toGeneratedAsset(existingAsset)!;
   }
 
   const extension = extensionForMimeType(parsed.mimeType);
@@ -328,6 +252,7 @@ export async function saveReferenceImageInput(input: ReferenceImageInput): Promi
       height: imageSize.height,
       createdAt
     })
+    .onConflictDoNothing({ target: assets.id })
     .run();
 
   return {
@@ -407,11 +332,15 @@ export async function readStoredAsset(assetId: string): Promise<{ file: StoredAs
       return undefined;
     }
 
-    void localAssetStorage.putObject({ filePath: file.filePath, bytes }).catch(() => undefined);
-    return {
-      file,
-      bytes
-    };
+    const current = getStoredAssetFile(assetId);
+    if (!current || current.filePath !== file.filePath || current.cloud?.key !== file.cloud?.key) return undefined;
+    try {
+      await localAssetStorage.restoreObject({ filePath: file.filePath, bytes });
+    } catch {
+      const newer = await localAssetStorage.getObject({ filePath: file.filePath }).catch(() => undefined);
+      if (newer) return { file: current, bytes: newer };
+    }
+    return { file, bytes };
   }
 }
 
@@ -426,141 +355,94 @@ export async function readStoredAssetMetadata(assetId: string): Promise<AssetMet
     return undefined;
   }
 
+  const generation = db.select({ id: generationRecords.id, model: generationRecords.model }).from(generationOutputs)
+    .innerJoin(generationRecords, eq(generationRecords.id, generationOutputs.generationId))
+    .where(eq(generationOutputs.assetId, assetId)).get();
   return {
     id: asset.file.id,
-    model: db.select({ model: generationRecords.model }).from(generationOutputs)
-      .innerJoin(generationRecords, eq(generationRecords.id, generationOutputs.generationId))
-      .where(eq(generationOutputs.assetId, assetId)).get()?.model ?? null,
+    generationId: generation?.id,
+    model: generation?.model ?? null,
     width: size.width,
     height: size.height
   };
 }
 
-async function generateSingleOutput(input: ImageProviderInput, provider: ImageProvider, signal?: AbortSignal): Promise<BatchOutputResult> {
-  const outputId = randomUUID();
-
+async function generateOutput(
+  generationId: string,
+  outputIndex: number,
+  format: OutputFormat,
+  request: () => Promise<ProviderResult>,
+  signal: AbortSignal
+) {
+  let saved: Awaited<ReturnType<typeof saveProviderImage>> | undefined;
+  let model: string | undefined;
+  let error: string | undefined;
   try {
-    throwIfAborted(signal);
-    const result = await callProviderWithRetry(
-      provider,
-      () =>
-        provider.generate(
-          {
-            ...input,
-            count: 1
-          },
-          signal
-        ),
-      signal
-    );
-    throwIfAborted(signal);
-
-    const providerImage = result.images[0];
-    if (!providerImage) {
-      throw new ProviderError("unsupported_provider_behavior", "上游图像服务没有返回图像结果。", 502);
-    }
-
-    const saved = await saveProviderImage(providerImage, input, signal);
-
-    return {
-      id: outputId,
-      status: "succeeded",
-      asset: saved.asset,
-      model: result.model,
-      cloudStorage: saved.cloudStorage
-    };
-  } catch (error) {
-    if (isAbortError(error) || signal?.aborted) {
-      throw error;
-    }
-
-    return {
-      id: outputId,
-      status: "failed",
-      error: errorToMessage(error)
-    };
+    const result = await request();
+    signal.throwIfAborted();
+    const image = result.images[0];
+    if (!image) throw new ProviderError("unsupported_provider_behavior", "上游图像服务没有返回图像结果。", 502);
+    saved = await saveProviderImage(image, format, signal);
+    model = result.model;
+  } catch (cause) {
+    signal.throwIfAborted();
+    error = errorToMessage(cause);
   }
+
+  const asset = saved?.asset;
+  try {
+    signal.throwIfAborted();
+    db.transaction((tx) => {
+      if (asset) tx.insert(assets).values(asset).run();
+      tx.insert(generationOutputs).values({
+        id: randomUUID(), generationId, outputIndex,
+        status: asset ? "succeeded" : "failed",
+        assetId: asset?.id, error, createdAt: new Date().toISOString()
+      }).run();
+    });
+  } catch (cause) {
+    if (saved) await localAssetStorage.deleteObject({ filePath: saved.filePath });
+    throw cause;
+  }
+  if (saved?.cloud && asset?.cloudObjectKey) {
+    const location = { key: asset.cloudObjectKey, bytes: saved.bytes, mimeType: asset.mimeType };
+    let fields: Partial<typeof assets.$inferInsert>;
+    try {
+      const storage = saved.cloud.provider === "cos"
+        ? new CosAssetStorageAdapter(saved.cloud.config)
+        : new S3CompatibleAssetStorageAdapter(saved.cloud.config);
+      const result = await storage.putObject(location);
+      fields = { cloudStatus: "uploaded", cloudUploadedAt: new Date().toISOString(), cloudEtag: result.etag, cloudRequestId: result.requestId };
+    } catch (cause) {
+      fields = { cloudStatus: "failed", cloudError: storageErrorMessage(cause) };
+    }
+    db.update(assets).set(fields).where(eq(assets.id, asset.id)).run();
+  }
+  return { assetId: asset?.id, model };
 }
 
-async function editSingleOutput(input: EditImageProviderInput, provider: ImageProvider, signal?: AbortSignal): Promise<BatchOutputResult> {
-  const outputId = randomUUID();
-
-  try {
-    throwIfAborted(signal);
-    const result = await callProviderWithRetry(
-      provider,
-      () =>
-        provider.edit(
-          {
-            ...input,
-            count: 1
-          },
-          signal
-        ),
-      signal
-    );
-    throwIfAborted(signal);
-
-    const providerImage = result.images[0];
-    if (!providerImage) {
-      throw new ProviderError("unsupported_provider_behavior", "上游图像服务没有返回图像结果。", 502);
-    }
-
-    const saved = await saveProviderImage(providerImage, input, signal);
-
-    return {
-      id: outputId,
-      status: "succeeded",
-      asset: saved.asset,
-      model: result.model,
-      cloudStorage: saved.cloudStorage
-    };
-  } catch (error) {
-    if (isAbortError(error) || signal?.aborted) {
-      throw error;
-    }
-
-    return {
-      id: outputId,
-      status: "failed",
-      error: errorToMessage(error)
-    };
-  }
-}
-
-async function saveProviderImage(image: ProviderImage, input: ImageProviderInput, _signal?: AbortSignal): Promise<SavedProviderImage> {
-  const assetId = randomUUID();
-  const fileName = `${assetId}.${input.outputFormat === "jpeg" ? "jpg" : input.outputFormat}`;
+async function saveProviderImage(image: ProviderImage, format: OutputFormat, signal: AbortSignal) {
+  const id = randomUUID();
+  const fileName = `${id}.${format === "jpeg" ? "jpg" : format}`;
   const relativePath = `assets/${fileName}`;
   const filePath = resolve(runtimePaths.dataDir, relativePath);
-  const mimeType = mimeTypes[input.outputFormat];
   const bytes = Buffer.from(image.b64Json, "base64");
-  const imageSize = await readImageSize(bytes);
+  const size = await readImageSize(bytes);
+  if (!size) throw new ProviderError("unsupported_provider_behavior", "Generated image dimensions could not be read.", 502);
 
-  if (!imageSize) {
-    throw new ProviderError("unsupported_provider_behavior", "Generated image dimensions could not be read.", 502);
-  }
-
-  await localAssetStorage.putObject({ filePath, bytes });
-  const cloudStorage = await saveAssetToConfiguredCloud({
-    fileName,
-    bytes,
-    mimeType,
-    createdAt: new Date().toISOString()
-  });
-
-  return {
-    asset: {
-      id: assetId,
-      url: `/api/assets/${assetId}`,
-      fileName,
-      mimeType,
-      width: imageSize.width,
-      height: imageSize.height,
-      cloud: toGeneratedAssetCloud(cloudStorage)
-    },
-    cloudStorage
+  signal.throwIfAborted();
+  const createdAt = new Date().toISOString();
+  const cloud = getActiveCloudStorageConfig();
+  const asset = {
+    id, fileName, relativePath, mimeType: mimeTypes[format], createdAt, ...size,
+    cloudProvider: cloud?.provider, cloudBucket: cloud?.config.bucket, cloudRegion: cloud?.config.region,
+    cloudObjectKey: cloud && buildCloudObjectKey(cloud.config.keyPrefix, fileName, createdAt),
+    cloudStatus: cloud && "pending",
+    cloudEndpoint: cloud?.provider === "s3" ? cloud.config.endpoint : undefined,
+    cloudForcePathStyle: cloud?.provider === "s3" ? Number(cloud.config.forcePathStyle) : null
   };
+  await localAssetStorage.putObject({ filePath, bytes });
+  return { asset, cloud, bytes, filePath };
 }
 
 async function readImageSize(bytes: Buffer): Promise<ImageSize | undefined> {
@@ -579,138 +461,14 @@ async function readImageSize(bytes: Buffer): Promise<ImageSize | undefined> {
   }
 }
 
-function createRunningGenerationRecord(input: PersistedGenerationInput): GenerationRecord {
+function createGenerationRecord(input: GenerationInput, status: "pending" | "running"): GenerationRecord {
+  const id = input.clientRequestId ?? randomUUID();
   const createdAt = new Date().toISOString();
-  const generationId = input.clientRequestId || randomUUID();
-  const existing = readGenerationRecord(generationId);
-  if (existing) {
-    return existing;
-  }
-
-  const referenceAssetIds = input.referenceAssetIds ?? (input.referenceAssetId ? [input.referenceAssetId] : []);
-  const primaryReferenceAssetId = referenceAssetIds[0] ?? input.referenceAssetId;
-
-  db.insert(generationRecords)
-    .values({
-      id: generationId,
-      mode: input.mode,
-      prompt: input.originalPrompt,
-      effectivePrompt: input.prompt,
-      presetId: input.presetId,
-      width: input.size.width,
-      height: input.size.height,
-      quality: input.quality,
-      model: input.model,
-      providerSourceId: input.providerSourceId,
-      providerLabel: input.providerLabel,
-      outputFormat: input.outputFormat,
-      count: input.count,
-      status: "running",
-      error: null,
-      referenceAssetId: primaryReferenceAssetId ?? null,
-      createdAt
-    })
-    .run();
-
-  referenceAssetIds.forEach((assetId, position) => {
-    db.insert(generationReferenceAssets)
-      .values({
-        generationId,
-        assetId,
-        position,
-        createdAt
-      })
-      .run();
-  });
-
-  return {
-    id: generationId,
-    mode: input.mode,
-    prompt: input.originalPrompt,
-    effectivePrompt: input.prompt,
-    presetId: input.presetId,
-    size: input.size,
-    quality: input.quality,
-    model: input.model,
-    providerSourceId: input.providerSourceId,
-    providerLabel: input.providerLabel,
-    outputFormat: input.outputFormat,
-    count: input.count,
-    status: "running",
-    referenceAssetIds: referenceAssetIds.length > 0 ? referenceAssetIds : undefined,
-    referenceAssetId: primaryReferenceAssetId,
-    createdAt,
-    outputs: []
-  };
-}
-
-function completeGenerationRecord(generationId: string, input: PersistedGenerationInput, outputs: BatchOutputResult[]): GenerationRecord {
-  input = { ...input, model: outputs.find((output) => output.model)?.model ?? input.model };
-  const existing = readGenerationRecord(generationId);
-  if (existing && isTerminalGenerationStatus(existing.status)) {
-    return existing;
-  }
-
-  const successCount = outputs.filter((output) => output.status === "succeeded").length;
-  const failureCount = outputs.length - successCount;
-  const status = resolveGenerationStatus(successCount, failureCount);
-  const error = failureCount > 0 ? `${failureCount} images failed.` : undefined;
-  const referenceAssetIds = input.referenceAssetIds ?? (input.referenceAssetId ? [input.referenceAssetId] : []);
-  const primaryReferenceAssetId = referenceAssetIds[0] ?? input.referenceAssetId;
-
-  db.update(generationRecords)
-    .set({
-      status,
-      error: error ?? null,
-      model: input.model,
-      providerSourceId: input.providerSourceId,
-      providerLabel: input.providerLabel,
-      referenceAssetId: primaryReferenceAssetId ?? null
-    })
-    .where(eq(generationRecords.id, generationId))
-    .run();
-
-  db.delete(generationOutputs).where(eq(generationOutputs.generationId, generationId)).run();
-
-  insertGenerationOutputs(generationId, outputs);
-
-  return readGenerationRecord(generationId) ?? {
-    id: generationId,
-    mode: input.mode,
-    prompt: input.originalPrompt,
-    effectivePrompt: input.prompt,
-    presetId: input.presetId,
-    size: input.size,
-    quality: input.quality,
-    model: input.model,
-    providerSourceId: input.providerSourceId,
-    providerLabel: input.providerLabel,
-    outputFormat: input.outputFormat,
-    count: input.count,
-    status,
-    error,
-    referenceAssetIds: referenceAssetIds.length > 0 ? referenceAssetIds : undefined,
-    referenceAssetId: primaryReferenceAssetId,
-    createdAt: existing?.createdAt ?? new Date().toISOString(),
-    outputs: outputs.map(toGenerationOutput)
-  };
-}
-
-function saveCompletedGenerationRecord(generationId: string, input: PersistedGenerationInput, outputs: BatchOutputResult[]): GenerationRecord {
-  input = { ...input, model: outputs.find((output) => output.model)?.model ?? input.model };
-  const createdAt = new Date().toISOString();
-  const successCount = outputs.filter((output) => output.status === "succeeded").length;
-  const failureCount = outputs.length - successCount;
-  const status = resolveGenerationStatus(successCount, failureCount);
-  const error = failureCount > 0 ? `${failureCount} 张图像生成失败。` : undefined;
-
-  const referenceAssetIds = input.referenceAssetIds ?? (input.referenceAssetId ? [input.referenceAssetId] : []);
-  const primaryReferenceAssetId = referenceAssetIds[0] ?? input.referenceAssetId;
-
-  db.insert(generationRecords)
-    .values({
-      id: generationId,
-      mode: input.mode,
+  const references = "referenceImages" in input ? input.referenceAssetIds ?? [] : [];
+  db.transaction((tx) => {
+    const inserted = tx.insert(generationRecords).values({
+      id,
+      mode: "referenceImages" in input ? "edit" : "generate",
       prompt: input.originalPrompt,
       effectivePrompt: input.prompt,
       presetId: input.presetId,
@@ -723,302 +481,32 @@ function saveCompletedGenerationRecord(generationId: string, input: PersistedGen
       outputFormat: input.outputFormat,
       count: input.count,
       status,
-      error,
-      referenceAssetId: primaryReferenceAssetId ?? null,
-      createdAt
-    })
-    .run();
-
-  referenceAssetIds.forEach((assetId, position) => {
-    db.insert(generationReferenceAssets)
-      .values({
-        generationId,
-        assetId,
-        position,
-        createdAt
-      })
-      .run();
+      referenceAssetId: references[0],
+      createdAt,
+      startedAt: status === "running" ? createdAt : null
+    }).onConflictDoNothing({ target: generationRecords.id }).run();
+    if (inserted.changes && references.length) {
+      tx.insert(generationReferenceAssets).values(
+        references.map((assetId, position) => ({ generationId: id, assetId, position, createdAt }))
+      ).run();
+    }
   });
-
-  for (const output of outputs) {
-    if (output.asset) {
-      db.insert(assets)
-        .values({
-          id: output.asset.id,
-          fileName: output.asset.fileName,
-          relativePath: `assets/${output.asset.fileName}`,
-          mimeType: output.asset.mimeType,
-          width: output.asset.width,
-          height: output.asset.height,
-          cloudProvider: output.cloudStorage?.provider ?? null,
-          cloudBucket: output.cloudStorage?.bucket ?? null,
-          cloudRegion: output.cloudStorage?.region ?? null,
-          cloudObjectKey: output.cloudStorage?.objectKey ?? null,
-          cloudStatus: output.cloudStorage?.status ?? null,
-          cloudError: output.cloudStorage?.error ?? null,
-          cloudUploadedAt: output.cloudStorage?.uploadedAt ?? null,
-          cloudEtag: output.cloudStorage?.etag ?? null,
-          cloudRequestId: output.cloudStorage?.requestId ?? null,
-          cloudEndpoint: output.cloudStorage?.endpoint ?? null,
-          cloudForcePathStyle: output.cloudStorage?.provider === "s3" ? (output.cloudStorage.forcePathStyle ? 1 : 0) : null,
-          createdAt
-        })
-        .run();
-    }
-
-    db.insert(generationOutputs)
-      .values({
-        id: output.id,
-        generationId,
-        status: output.status,
-        assetId: output.asset?.id ?? null,
-        error: output.error ?? null,
-        createdAt
-      })
-      .run();
-  }
-
-  return {
-    id: generationId,
-    mode: input.mode,
-    prompt: input.originalPrompt,
-    effectivePrompt: input.prompt,
-    presetId: input.presetId,
-    size: input.size,
-    quality: input.quality,
-    model: input.model,
-    providerSourceId: input.providerSourceId,
-    providerLabel: input.providerLabel,
-    outputFormat: input.outputFormat,
-    count: input.count,
-    status,
-    error,
-    referenceAssetIds: referenceAssetIds.length > 0 ? referenceAssetIds : undefined,
-    referenceAssetId: primaryReferenceAssetId,
-    createdAt,
-    outputs: outputs.map(toGenerationOutput)
-  };
+  return readGenerationRecord(id)!;
 }
 
-function insertGenerationOutputs(generationId: string, outputs: BatchOutputResult[]): void {
-  const createdAt = new Date().toISOString();
-
-  for (const output of outputs) {
-    if (output.asset) {
-      db.insert(assets)
-        .values({
-          id: output.asset.id,
-          fileName: output.asset.fileName,
-          relativePath: `assets/${output.asset.fileName}`,
-          mimeType: output.asset.mimeType,
-          width: output.asset.width,
-          height: output.asset.height,
-          cloudProvider: output.cloudStorage?.provider ?? null,
-          cloudBucket: output.cloudStorage?.bucket ?? null,
-          cloudRegion: output.cloudStorage?.region ?? null,
-          cloudObjectKey: output.cloudStorage?.objectKey ?? null,
-          cloudStatus: output.cloudStorage?.status ?? null,
-          cloudError: output.cloudStorage?.error ?? null,
-          cloudUploadedAt: output.cloudStorage?.uploadedAt ?? null,
-          cloudEtag: output.cloudStorage?.etag ?? null,
-          cloudRequestId: output.cloudStorage?.requestId ?? null,
-          cloudEndpoint: output.cloudStorage?.endpoint ?? null,
-          cloudForcePathStyle: output.cloudStorage?.provider === "s3" ? (output.cloudStorage.forcePathStyle ? 1 : 0) : null,
-          createdAt
-        })
-        .run();
-    }
-
-    db.insert(generationOutputs)
-      .values({
-        id: output.id,
-        generationId,
-        status: output.status,
-        assetId: output.asset?.id ?? null,
-        error: output.error ?? null,
-        createdAt
-      })
-      .run();
-  }
-}
-
-function updateGenerationRecordStatus(
-  generationId: string,
-  status: Extract<GenerationStatus, "cancelled" | "failed">,
-  error: string
-): GenerationRecord | undefined {
-  const existing = readGenerationRecord(generationId);
-  if (!existing) {
-    return undefined;
-  }
-
-  if (isTerminalGenerationStatus(existing.status)) {
-    return existing;
-  }
-
+function completeRecord(
+  id: string,
+  status: Exclude<GenerationStatus, "pending" | "running">,
+  error?: string,
+  model?: string
+): GenerationRecord {
   db.update(generationRecords)
-    .set({
-      status,
-      error
-    })
-    .where(eq(generationRecords.id, generationId))
+    .set({ status, error: error ?? null, model, completedAt: new Date().toISOString() })
+    .where(and(eq(generationRecords.id, id), inArray(generationRecords.status, ["pending", "running"])))
     .run();
-
-  return readGenerationRecord(generationId);
+  return readGenerationRecord(id)!;
 }
 
-function isTerminalGenerationStatus(status: GenerationStatus): boolean {
-  return status === "succeeded" || status === "partial" || status === "failed" || status === "cancelled";
-}
-
-function readGenerationRecord(generationId: string): GenerationRecord | undefined {
-  const record = db.select().from(generationRecords).where(eq(generationRecords.id, generationId)).get();
-  if (!record) {
-    return undefined;
-  }
-
-  const outputRows = db
-    .select()
-    .from(generationOutputs)
-    .where(eq(generationOutputs.generationId, generationId))
-    .orderBy(generationOutputs.createdAt)
-    .all();
-  const referenceRows = db
-    .select()
-    .from(generationReferenceAssets)
-    .where(eq(generationReferenceAssets.generationId, generationId))
-    .all()
-    .sort((left, right) => left.position - right.position);
-  const assetIds = outputRows.flatMap((output) => (output.assetId ? [output.assetId] : []));
-  const assetRows = assetIds.length > 0 ? db.select().from(assets).where(inArray(assets.id, assetIds)).all() : [];
-  const assetById = new Map(assetRows.map((asset) => [asset.id, asset]));
-  const referenceAssetIds = referenceRows.map((referenceRow) => referenceRow.assetId);
-
-  return {
-    id: record.id,
-    mode: record.mode as ImageMode,
-    prompt: record.prompt,
-    effectivePrompt: record.effectivePrompt,
-    presetId: record.presetId,
-    size: {
-      width: record.width,
-      height: record.height
-    },
-    quality: record.quality as ImageQuality,
-    model: record.model ?? undefined,
-    providerSourceId: record.providerSourceId ?? undefined,
-    providerLabel: record.providerLabel ?? undefined,
-    outputFormat: record.outputFormat as OutputFormat,
-    count: record.count,
-    status: record.status as GenerationStatus,
-    error: record.error ?? undefined,
-    referenceAssetIds: referenceAssetIds.length > 0 ? referenceAssetIds : record.referenceAssetId ? [record.referenceAssetId] : undefined,
-    referenceAssetId: record.referenceAssetId ?? undefined,
-    createdAt: record.createdAt,
-    outputs: outputRows.map((output) => ({
-      id: output.id,
-      status: output.status as OutputStatus,
-      asset: output.assetId ? toGeneratedAsset(assetById.get(output.assetId)) : undefined,
-      error: output.error ?? undefined
-    }))
-  };
-}
-
-function toGeneratedAsset(asset: (typeof assets.$inferSelect) | undefined): GeneratedAsset | undefined {
-  if (!asset) {
-    return undefined;
-  }
-
-  return {
-    id: asset.id,
-    url: `/api/assets/${asset.id}`,
-    fileName: asset.fileName,
-    mimeType: asset.mimeType,
-    width: asset.width,
-    height: asset.height,
-    cloud:
-      (asset.cloudProvider === "cos" || asset.cloudProvider === "s3") && (asset.cloudStatus === "uploaded" || asset.cloudStatus === "failed")
-        ? {
-            provider: asset.cloudProvider,
-            status: asset.cloudStatus,
-            lastError: asset.cloudError ?? undefined,
-            uploadedAt: asset.cloudUploadedAt ?? undefined
-          }
-        : undefined
-  };
-}
-
-function resolveGenerationStatus(successCount: number, failureCount: number): GenerationStatus {
-  if (successCount > 0 && failureCount > 0) {
-    return "partial";
-  }
-  if (successCount > 0) {
-    return "succeeded";
-  }
-  return "failed";
-}
-
-function toGenerationOutput(output: BatchOutputResult): GenerationOutput {
-  return {
-    id: output.id,
-    status: output.status,
-    asset: output.asset,
-    error: output.error
-  };
-}
-
-async function saveAssetToConfiguredCloud(input: {
-  fileName: string;
-  bytes: Buffer;
-  mimeType: string;
-  createdAt: string;
-}): Promise<AssetCloudStorageRecord | undefined> {
-  const active = getActiveCloudStorageConfig();
-  if (!active) {
-    return undefined;
-  }
-
-  const objectKey = buildCloudObjectKey(active.config.keyPrefix, input.fileName, input.createdAt);
-
-  try {
-    const result =
-      active.provider === "cos"
-        ? await new CosAssetStorageAdapter(active.config).putObject({
-            key: objectKey,
-            bytes: input.bytes,
-            mimeType: input.mimeType
-          })
-        : await new S3CompatibleAssetStorageAdapter(active.config).putObject({
-            key: objectKey,
-            bytes: input.bytes,
-            mimeType: input.mimeType
-          });
-
-    return {
-      provider: active.provider,
-      bucket: active.config.bucket,
-      region: active.config.region,
-      objectKey,
-      status: "uploaded",
-      endpoint: active.provider === "s3" ? active.config.endpoint : undefined,
-      forcePathStyle: active.provider === "s3" ? active.config.forcePathStyle : undefined,
-      uploadedAt: new Date().toISOString(),
-      etag: result.etag,
-      requestId: result.requestId
-    };
-  } catch (error) {
-    return {
-      provider: active.provider,
-      bucket: active.config.bucket,
-      region: active.config.region,
-      objectKey,
-      status: "failed",
-      endpoint: active.provider === "s3" ? active.config.endpoint : undefined,
-      forcePathStyle: active.provider === "s3" ? active.config.forcePathStyle : undefined,
-      error: storageErrorMessage(error)
-    };
-  }
-}
 
 async function readCloudAsset(location: StoredCloudAssetLocation | undefined): Promise<Buffer | undefined> {
   const active = getActiveCloudStorageConfig();
@@ -1081,136 +569,14 @@ function toCloudAssetLocation(asset: typeof assets.$inferSelect): StoredCloudAss
   };
 }
 
-function toGeneratedAssetCloud(cloudStorage: AssetCloudStorageRecord | undefined): GeneratedAssetCloudInfo | undefined {
-  if (!cloudStorage) {
-    return undefined;
-  }
-
-  return {
-    provider: cloudStorage.provider,
-    status: cloudStorage.status,
-    lastError: cloudStorage.error,
-    uploadedAt: cloudStorage.uploadedAt
-  };
-}
-
-async function mapWithConcurrency<T, TResult>(
-  items: T[],
-  concurrency: number,
-  mapper: (item: T) => Promise<TResult>
-): Promise<TResult[]> {
-  const results = new Array<TResult>(items.length);
-  let nextIndex = 0;
-
-  async function worker(): Promise<void> {
-    while (nextIndex < items.length) {
-      const currentIndex = nextIndex;
-      nextIndex += 1;
-      results[currentIndex] = await mapper(items[currentIndex]);
-    }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
-  return results;
-}
-
-async function callProviderWithRetry<T>(
-  provider: ImageProvider,
-  operation: () => Promise<T>,
-  signal?: AbortSignal
-): Promise<T> {
-  if (provider.retryTransientErrors === false) {
-    throwIfAborted(signal);
-    return operation();
-  }
-
-  let lastError: unknown;
-
-  for (let attempt = 0; attempt <= TRANSIENT_PROVIDER_RETRY_DELAYS_MS.length; attempt += 1) {
-    try {
-      throwIfAborted(signal);
-      return await operation();
-    } catch (error) {
-      if (isAbortError(error) || signal?.aborted || !isTransientProviderError(error)) {
-        throw error;
-      }
-
-      lastError = error;
-      const delayMs = TRANSIENT_PROVIDER_RETRY_DELAYS_MS[attempt];
-      if (delayMs === undefined) {
-        break;
-      }
-
-      await delay(delayMs, signal);
-    }
-  }
-
-  throw lastError;
-}
-
-function isTransientProviderError(error: unknown): boolean {
-  if (!(error instanceof ProviderError)) {
-    return false;
-  }
-
-  if (error.status === 429 || error.status === 503 || error.status === 504) {
-    return true;
-  }
-
-  return (
-    error.status === 502 &&
-    /stream disconnected|connection|timeout|temporar|upstream/iu.test(error.message)
-  );
-}
-
-async function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  throwIfAborted(signal);
-
-  await new Promise<void>((resolve, reject) => {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-
-    const abort = (): void => {
-      if (timeoutId !== undefined) {
-        clearTimeout(timeoutId);
-      }
-      reject(new DOMException("The operation was aborted.", "AbortError"));
-    };
-
-    timeoutId = setTimeout(() => {
-      signal?.removeEventListener("abort", abort);
-      resolve();
-    }, ms);
-
-    signal?.addEventListener("abort", abort, { once: true });
-  });
-}
-
 function errorToMessage(error: unknown): string {
-  if (error instanceof ProviderError) {
-    return sanitizeGenerationErrorMessage(error.message);
-  }
-  if (error instanceof Error && error.message) {
-    return sanitizeGenerationErrorMessage(error.message);
-  }
-  return "图像生成失败，请重试。";
-}
-
-function sanitizeGenerationErrorMessage(message: string): string {
-  return message
+  if (!(error instanceof Error) || !error.message) return "图像生成失败，请重试。";
+  return error.message
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [redacted]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, "sk-[redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/giu, "sk-[redacted]")
+    .replace(/(\b(?:api[-_ ]?key|access[_-]?token)["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/giu, "$1[redacted]")
     .trim()
     .slice(0, 1200);
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) {
-    throw new DOMException("The operation was aborted.", "AbortError");
-  }
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
 }
 
 function isInsideDirectory(filePath: string, directory: string): boolean {
