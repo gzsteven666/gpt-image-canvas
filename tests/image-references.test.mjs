@@ -80,6 +80,19 @@ test("asset-only changes rebind all shapes, including unresolved and URL referen
   c.apply("a");
 });
 
+test("shared assets stay indexed across pages without rescanning on insert or rebind", () => {
+  const c = canvas();
+  const first = { ...shape("a", "x"), parentId: "page:one" };
+  const second = { ...shape("b", "x"), parentId: "page:two" };
+  c.apply(asset("x", "old"), first, second);
+  c.apply(asset("x", "new"));
+  c.apply("a");
+  c.apply(asset("y", "new"), { ...second, props: { assetId: "y" } });
+  c.apply("x");
+  c.apply("b", "y");
+  assert.equal(c.scans(), 1);
+});
+
 test("a rebuild can already include the next store notification", () => {
   const c = canvas();
   const first = c.stage(asset("x", "one"));

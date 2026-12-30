@@ -1,7 +1,11 @@
 import { desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { GeneratedAsset, GenerationRecord, GenerationOutput } from "../contracts.js";
 import { db } from "../../infrastructure/database.js";
-import { assets, generationOutputs, generationRecords, generationReferenceAssets } from "../../infrastructure/schema.js";
+import { assets, generationMasks, generationOutputs, generationRecords, generationReferenceAssets } from "../../infrastructure/schema.js";
+
+export function readGenerationMask(id: string): Buffer | undefined {
+  return db.select({ png: generationMasks.png }).from(generationMasks).where(eq(generationMasks.generationId, id)).get()?.png;
+}
 
 export function readGenerationRecord(id: string): GenerationRecord | undefined {
   return hydrate(db.select().from(generationRecords).where(eq(generationRecords.id, id)).all())[0];
@@ -27,6 +31,8 @@ function hydrate(records: (typeof generationRecords.$inferSelect)[]): Generation
   const references = db.select().from(generationReferenceAssets)
     .where(inArray(generationReferenceAssets.generationId, ids))
     .orderBy(generationReferenceAssets.position).all();
+  const masked = new Set(db.select({ id: generationMasks.generationId }).from(generationMasks)
+    .where(inArray(generationMasks.generationId, ids)).all().map((row) => row.id));
   const outputsById = Map.groupBy(outputs, ({ output }) => output.generationId);
   const referencesById = Map.groupBy(references, (reference) => reference.generationId);
 
@@ -50,6 +56,7 @@ function hydrate(records: (typeof generationRecords.$inferSelect)[]): Generation
       error: row.error ?? undefined,
       referenceAssetIds,
       referenceAssetId: referenceAssetIds?.[0],
+      hasMask: masked.has(row.id) || undefined,
       createdAt: row.createdAt,
       startedAt: row.startedAt ?? undefined,
       completedAt: row.completedAt ?? undefined,

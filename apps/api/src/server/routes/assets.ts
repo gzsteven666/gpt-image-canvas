@@ -34,10 +34,16 @@ export function registerAssetRoutes(app: Hono): void {
       return c.json(errorResponse("not_found", "Asset not found."), 404);
     }
 
+    const headers = { "Cache-Control": "private, no-cache", ETag: preview.etag };
+    const condition = c.req.header("If-None-Match");
+    if (condition === "*" || condition?.split(",").some((tag) => tag.trim().replace(/^W\//u, "") === preview.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+
     return new Response(new Uint8Array(preview.bytes), {
       status: 200,
       headers: {
-        "Cache-Control": "private, no-cache",
+        ...headers,
         "Content-Disposition": `inline; filename="${downloadFileName(c.req.param("id"))}-${preview.width}.webp"`,
         "Content-Type": "image/webp"
       }

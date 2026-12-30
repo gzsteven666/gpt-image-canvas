@@ -104,6 +104,16 @@ Agent can use the original prompt or plan a product set, variations or a backgro
 
 Plan execution is DAG-based. Independent jobs can run in parallel, jobs that reference generated outputs wait for their dependencies, and `Retry failed` reruns failed or blocked jobs while keeping successful upstream outputs. A single plan is capped at 16 generated images, including intermediate anchors.
 
+### Canvas pages and image tools
+
+- Use `+` to add a page and `…` to rename, duplicate or remove it. Pages keep their own shapes and views, sharing Gallery and Task center. Removing a page keeps the Gallery. Deleting an individual image still syncs when its last canvas reference disappears.
+- Filter Gallery by prompt, model, provider, actual dimensions and local date range. Open a version tree to follow references, restore settings or branch from any available version. Uploaded originals keep your current settings.
+- Select one image, open the brush, paint and apply a mask, then submit your edit. This requires one original and an Images edit endpoint with PNG mask support. Direct Codex and Chat Completions routes are not supported. History retries restore the original mask.
+- Select two images on the canvas or in Gallery to compare, swap, zoom and pan. You can also pin a baseline in the version tree.
+- The chart in Task center filters all retained generation records by model, provider and date. Success rate counts complete successes over successes, partial results and failures. Duration excludes queue time; image count includes retained successful outputs.
+
+[Verification and benchmarks](docs/phases-2-3.md)
+
 ## Cloud Backup
 
 Generated images are always saved locally first. If Tencent Cloud COS or Cloudflare R2 / S3-compatible storage is enabled from the in-app cloud storage dialog, new images are also uploaded to:

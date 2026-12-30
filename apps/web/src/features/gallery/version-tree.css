@@ -1,0 +1,271 @@
+.version-tree {
+  width: min(68rem, calc(100% - 2rem));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper-panel);
+  box-shadow: var(--shadow-lift);
+  color: var(--ink);
+  font: 0.875rem/1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  padding: 0;
+}
+
+.version-tree::backdrop {
+  background: rgb(21 17 13 / 0.72);
+}
+
+.version-tree__panel {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.version-tree :is(header, footer, h2),
+.version-tree__pages,
+.version-tree__refs,
+.version-tree__refs button {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.version-tree :is(header, footer),
+.version-tree__message {
+  padding: 0.65rem 1rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper-soft);
+  justify-content: space-between;
+}
+
+.version-tree h2 {
+  font-family: var(--font-editorial);
+  font-size: 1.15rem;
+  font-weight: 800;
+  text-wrap: balance;
+}
+
+.version-tree footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+}
+
+.version-tree footer button {
+  height: auto;
+  white-space: normal;
+}
+
+.version-tree button.gallery-icon-action {
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+}
+
+.version-tree__body {
+  display: grid;
+  grid-template-columns: minmax(15rem, 29%) minmax(0, 1fr);
+  height: min(42rem, 72dvh);
+  min-height: 12rem;
+}
+
+.version-tree nav {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.version-tree__list,
+.version-tree__detail {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.version-tree__list {
+  flex: 1;
+  padding: 0.45rem;
+}
+
+.version-tree__node,
+.version-tree__refs button {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--ink);
+  transition: background-color var(--motion-duration-control) ease, border-color var(--motion-duration-control) ease;
+}
+
+.version-tree__node {
+  display: grid;
+  grid-template-columns: 3rem minmax(0, 1fr);
+  width: 100%;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem;
+  padding-inline-start: calc(0.5rem + var(--indent));
+  text-align: left;
+}
+
+.version-tree__node:hover,
+.version-tree__refs button {
+  border-color: var(--line);
+  background: var(--paper-soft);
+}
+
+.version-tree__node[aria-current="true"],
+.version-tree__refs button:hover {
+  background: var(--focus-soft);
+  border-color: var(--focus);
+}
+
+.version-tree__node small {
+  display: block;
+  color: var(--muted-ink);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.version-tree__node span svg {
+  display: inline;
+  margin-inline: 0.25rem;
+}
+
+.version-tree img {
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+  border-radius: 5px;
+}
+
+.version-tree__node img,
+.version-tree__refs img {
+  width: 3rem;
+  height: 3rem;
+  object-fit: cover;
+}
+
+.version-tree__pages {
+  justify-content: space-between;
+  padding: 0.4rem;
+  border-top: 1px solid var(--line);
+}
+
+.version-tree__detail {
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.version-tree__preview {
+  display: grid;
+  place-items: center;
+  background: var(--paper);
+  border-radius: 7px;
+  height: clamp(12rem, 36dvh, 22rem);
+}
+
+.version-tree__preview img {
+  width: 100%;
+  height: clamp(12rem, 36dvh, 22rem);
+  object-fit: contain;
+}
+
+.version-tree__detail h3 {
+  margin: 0.8rem 0;
+  font-weight: 800;
+}
+
+.version-tree__detail :is(.gallery-tags, p),
+.version-tree__refs {
+  margin-bottom: 0.8rem;
+}
+
+.version-tree__refs {
+  flex-wrap: wrap;
+}
+
+.version-tree__refs button {
+  min-height: 2.75rem;
+  padding: 0.2rem 0.5rem 0.2rem 0.2rem;
+  font-size: 0.78rem;
+}
+
+.version-tree__detail p {
+  white-space: pre-wrap;
+}
+
+.version-tree summary {
+  cursor: pointer;
+  min-height: 2.75rem;
+  padding-block: 0.6rem;
+}
+
+@media (max-width: 760px) {
+  .version-tree {
+    width: calc(100% - 1rem);
+  }
+
+  .version-tree__panel {
+    max-height: calc(100dvh - 1rem);
+  }
+
+  .version-tree__body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    min-height: 20rem;
+    height: 80dvh;
+  }
+
+  .version-tree nav {
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .version-tree__list {
+    display: flex;
+    scrollbar-gutter: auto;
+  }
+
+  .version-tree__node {
+    flex: 0 0 12rem;
+    padding-inline-start: 0.4rem;
+  }
+
+  .version-tree__pages {
+    flex-direction: column;
+    border: 0;
+    gap: 0;
+    padding: 0;
+  }
+
+  .version-tree__pages span {
+    font-size: 0.7rem;
+  }
+
+  .version-tree footer {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 0.5rem;
+  }
+
+  .version-tree footer button {
+    min-width: 0;
+    padding: 0.3rem;
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .version-tree__node,
+  .version-tree__refs button {
+    transition: none;
+  }
+}

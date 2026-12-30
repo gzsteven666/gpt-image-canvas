@@ -1,0 +1,120 @@
+.inpaint-editor {
+  margin: auto;
+  padding: 0;
+  width: min(1040px, calc(100vw - 32px));
+  height: min(880px, calc(100dvh - 32px));
+  max-width: none;
+  max-height: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: var(--shadow-lift);
+  background: var(--paper-panel);
+  color: var(--ink);
+  font: 14px/1.45 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overscroll-behavior: contain;
+}
+
+.inpaint-editor[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(96px, 1fr) auto;
+}
+
+.inpaint-editor::backdrop { background: rgb(18 21 20 / 58%); }
+.app-root[data-canvas-theme="dark"] .inpaint-editor { --focus: #5eead4; --danger: #fda99a; }
+.inpaint-editor :where(header, footer, label, button, .inpaint-editor__tools) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inpaint-editor header, .inpaint-editor footer, .inpaint-editor__tools { padding: 6px 16px; }
+.inpaint-editor header { border-bottom: 1px solid var(--line); }
+.inpaint-editor h2 { font-size: 17px; font-weight: 700; text-wrap: balance; }
+.inpaint-editor header button { margin-left: auto; }
+.inpaint-editor header span, .inpaint-editor footer p { font-size: 13px; color: var(--muted-ink); }
+.inpaint-editor footer { justify-content: flex-end; flex-wrap: wrap; padding-block: 10px; }
+.inpaint-editor footer p { margin-right: auto; text-wrap: pretty; }
+.inpaint-editor footer button { padding-inline: 14px; }
+.inpaint-editor__tools { gap: 4px; flex-wrap: wrap; }
+.inpaint-editor__tools label { flex: 1; min-width: min(100%, 230px); max-width: 370px; margin-left: auto; }
+.inpaint-editor__tools input { flex: 1; min-width: 0; height: 44px; accent-color: var(--focus); }
+.inpaint-editor__tools label span { width: 62px; text-align: right; }
+.inpaint-editor button {
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 6px;
+  transition-property: background-color, color, transform;
+  transition-duration: var(--motion-duration-control);
+}
+
+.inpaint-editor button[aria-pressed="true"] {
+  color: var(--focus);
+  background: var(--focus-soft);
+  box-shadow: inset 0 0 0 1px var(--focus);
+}
+
+.inpaint-editor button:disabled { cursor: not-allowed; }
+.inpaint-editor__tools button:disabled { color: var(--muted-ink); opacity: .6; }
+.inpaint-editor :is(button, input, canvas):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.inpaint-editor__stage {
+  container-type: size;
+  overflow: clip;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  background: var(--paper);
+  border-block: 1px solid var(--line);
+  user-select: none;
+}
+
+.inpaint-editor__stage p { text-align: center; text-wrap: pretty; }
+.inpaint-editor__stage [role="alert"] { color: var(--danger); }
+.inpaint-editor__frame { position: relative; outline: 1px solid var(--image-outline); outline-offset: -1px; }
+.inpaint-editor__frame img, .inpaint-editor__frame canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.inpaint-editor__frame img { pointer-events: none; }
+.inpaint-editor__frame canvas { touch-action: none; cursor: crosshair; opacity: .58; }
+.inpaint-editor__cursor {
+  display: none;
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  aspect-ratio: 1;
+  border: 1px solid white;
+  box-shadow: 0 0 0 1px black;
+  border-radius: 50%;
+}
+
+.inpaint-editor__frame canvas:focus-visible + .inpaint-editor__cursor { display: block; }
+@media (hover: hover) {
+  .inpaint-editor__frame canvas:hover + .inpaint-editor__cursor { display: block; }
+  .inpaint-editor button:not(.primary-action, :disabled, [aria-pressed="true"]):hover { background: var(--paper); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .inpaint-editor button:enabled:active { transform: scale(var(--motion-scale-press)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inpaint-editor button { transition: none; }
+}
+
+@media (max-width: 620px), (max-height: 500px) {
+  .inpaint-editor { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  .inpaint-editor header, .inpaint-editor footer, .inpaint-editor__tools { padding: 4px 10px; }
+  .inpaint-editor__tools { justify-content: space-between; gap: 2px; }
+  .inpaint-editor__stage { padding: 6px; }
+}
+
+@media (max-width: 510px) {
+  .inpaint-editor__tools label { flex-basis: 100%; max-width: none; }
+  .inpaint-editor footer p { width: 100%; min-height: 19px; }
+}

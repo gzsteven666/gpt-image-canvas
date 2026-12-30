@@ -1,6 +1,6 @@
 import type { GenerationRecord } from "../contracts.js";
 import { createConfiguredImageProvider } from "../providers/image-provider-selection.js";
-import type { EditImageProviderInput, ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
+import { unsupportedMaskError, type EditImageProviderInput, type ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
 import { beginGeneration, markInterruptedGenerationRecordsFailed } from "./image-generation.js";
 import { generationRetryAt, queueShutdown } from "./generation-queue.js";
 import { readGenerationRecord } from "./records.js";
@@ -25,6 +25,7 @@ async function startGenerationTask(input: ImageProviderInput | EditImageProvider
     if (existing) return existing;
   }
 
+  if ("mask" in input && input.mask && input.providerSourceId === "codex") throw unsupportedMaskError();
   const provider = await createConfiguredImageProvider(queueShutdown, input.providerSourceId);
   const { record, completion } = await beginGeneration(input, provider);
   void completion.catch((error) => {

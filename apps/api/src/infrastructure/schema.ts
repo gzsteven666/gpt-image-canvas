@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm";
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { blob, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -168,6 +168,11 @@ export const generationRecords = sqliteTable("generation_records", {
   createdAt: text("created_at").notNull()
 });
 
+export const generationMasks = sqliteTable("generation_masks", {
+  generationId: text("generation_id").primaryKey().references(() => generationRecords.id, { onDelete: "cascade" }),
+  png: blob("png", { mode: "buffer" }).notNull()
+});
+
 export const generationOutputs = sqliteTable("generation_outputs", {
   id: text("id").primaryKey(),
   outputIndex: integer("output_index").notNull(),
@@ -189,6 +194,11 @@ export const generationReferenceAssets = sqliteTable("generation_reference_asset
     .references(() => assets.id),
   position: integer("position").notNull(),
   createdAt: text("created_at").notNull()
+});
+
+export const referenceOrigins = sqliteTable("reference_origins", {
+  assetId: text("asset_id").primaryKey().references(() => assets.id, { onDelete: "cascade" }),
+  generationId: text("generation_id").notNull().references(() => generationRecords.id, { onDelete: "cascade" })
 });
 
 export const generationRelations = relations(generationRecords, ({ many, one }) => ({

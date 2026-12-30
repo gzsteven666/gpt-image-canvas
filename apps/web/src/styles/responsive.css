@@ -309,7 +309,7 @@
   }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 610px) {
   .top-navigation__inner {
     gap: 0.45rem;
   }
@@ -347,7 +347,31 @@
   .top-navigation__settings span {
     display: none;
   }
+}
 
+@media (max-width: 430px) {
+  .top-navigation__inner { padding-inline: 0.375rem; }
+  .top-navigation .brand-lockup { display: none; }
+  .top-navigation__actions,
+  .top-navigation__links {
+    flex: 1;
+    min-width: 0;
+    gap: 0.2rem;
+  }
+
+  .top-navigation__link {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-inline: 0.125rem;
+  }
+
+  .top-navigation__link,
+  .language-switcher__button,
+  .top-navigation__settings { height: 2.5rem; }
+  .top-navigation__settings { min-width: 2.5rem; }
+}
+
+@media (max-width: 520px) {
   .provider-config-dialog__header h2 {
     font-size: 1.22rem;
   }

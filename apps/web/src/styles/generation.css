@@ -486,8 +486,8 @@
 
 .canvas-image-open-button {
   display: grid;
-  width: 2rem;
-  height: 2rem;
+  width: 2.5rem;
+  height: 2.5rem;
   place-items: center;
   border: 1px solid rgb(255 255 255 / 0.72);
   border-radius: 999px;
@@ -496,6 +496,29 @@
   color: #fffaf0;
   pointer-events: auto;
   transition: background 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mask-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+}
+
+.mask-actions .secondary-action {
+  font-size: 0.8125rem;
+  padding-inline: 0.625rem;
+}
+
+.mask-actions[data-active="true"] .secondary-action {
+  color: var(--focus);
+  background: var(--focus-soft);
+  border-color: var(--focus);
+}
+
+@media (pointer: coarse) {
+  .canvas-image-open-button,
+  .mask-actions .history-icon-action { width: 44px; height: 44px; }
 }
 
 .canvas-image-open-button:hover {

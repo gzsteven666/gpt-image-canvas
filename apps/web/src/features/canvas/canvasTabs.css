@@ -1,0 +1,95 @@
+.canvas-tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-width: 0;
+  padding-inline: 8px;
+  gap: 2px;
+  background: var(--paper-soft);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.canvas-tabs__list {
+  display: flex;
+  min-width: 0;
+  overflow: auto hidden;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+
+.canvas-tabs__list button {
+  flex: none;
+  max-width: 14rem;
+  height: 42px;
+  overflow: hidden;
+  padding-inline: 16px;
+  border-right: 1px solid var(--line);
+  color: var(--muted-ink);
+  font-weight: 600;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.canvas-tabs__list [aria-selected="true"] {
+  color: var(--ink);
+  background: var(--paper-panel);
+  box-shadow: inset 0 -3px var(--focus);
+}
+
+.canvas-tabs__tool {
+  display: grid;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border-radius: 6px;
+}
+
+.canvas-tabs__tool:disabled { opacity: 0.45; }
+.canvas-tabs button:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+.canvas-tabs__tool:hover:not(:disabled),
+.canvas-tabs__list button:hover { background: var(--focus-soft); }
+
+.canvas-settings {
+  width: min(25rem, 92vw);
+  max-height: 90dvh;
+  margin: auto;
+  padding: 14px 18px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper-panel);
+  color: var(--ink);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.canvas-settings::backdrop { background: rgb(20 18 16 / 48%); }
+
+.canvas-settings header,
+.canvas-settings footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.canvas-settings h2 { font-size: 1rem; font-weight: 800; }
+.canvas-settings header { margin-bottom: 12px; }
+.canvas-settings p { margin-top: 8px; }
+.canvas-settings__delete, .canvas-settings [role="alert"] { color: var(--danger); }
+.canvas-settings footer { margin-top: 20px; flex-wrap: wrap; justify-content: flex-end; }
+.canvas-settings__delete { margin-right: auto; }
+.canvas-settings footer button:not(.canvas-tabs__tool) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 12px;
+}
+
+@media (max-width: 720px) {
+  .canvas-tabs__list button { height: 44px; max-width: 10rem; padding-inline: 12px; }
+  .canvas-tabs__tool { width: 44px; height: 44px; }
+  .canvas-settings footer button:not(.canvas-tabs__tool) { padding-inline: 8px; }
+}

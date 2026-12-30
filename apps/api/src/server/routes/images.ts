@@ -7,10 +7,11 @@ import {
   startReferenceImageGenerationTask,
   startTextToImageGenerationTask
 } from "../../domain/generation/generation-tasks.js";
+import { readGenerationMask } from "../../domain/generation/records.js";
 import { ProviderError } from "../../infrastructure/providers/image-provider.js";
 import { errorResponse, providerErrorJson } from "../http/errors.js";
 import { readJson } from "../http/json.js";
-import { parseEditPayload, parseGeneratePayload } from "../http/validation.js";
+import { parseBaseImagePayload, parseEditPayload, parseGeneratePayload } from "../http/validation.js";
 
 export function registerImageRoutes(app: Hono): void {
   initializeGenerationTaskManager();
@@ -61,7 +62,7 @@ export function registerImageRoutes(app: Hono): void {
       return c.json(payload.error, 400);
     }
 
-    const base = parseGeneratePayload(payload.value);
+    const base = parseBaseImagePayload(payload.value);
     if (!base.ok) return c.json(base.error, 400);
     if (base.value.clientRequestId) {
       const record = readGenerationTaskRecord(base.value.clientRequestId);
@@ -91,6 +92,12 @@ export function registerImageRoutes(app: Hono): void {
     }
 
     return c.json({ record });
+  });
+
+  app.get("/api/generations/:id/mask", (c) => {
+    const png = readGenerationMask(c.req.param("id").trim());
+    if (!png) return c.json(errorResponse("not_found", "Generation mask not found."), 404);
+    return c.body(new Uint8Array(png), 200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
   });
 
   app.post("/api/generations/:id/cancel", (c) => {

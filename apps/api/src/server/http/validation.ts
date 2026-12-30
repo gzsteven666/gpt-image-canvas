@@ -22,9 +22,10 @@ import {
   type SaveStorageConfigRequest,
   type StylePresetId
 } from "../../domain/contracts.js";
-import { getStoredAssetFile, readStoredAsset } from "../../domain/generation/image-generation.js";
+import { getStoredAssetFile, readStoredAsset, saveReferenceImageInput } from "../../domain/generation/image-generation.js";
 import { isCustomId, isProviderSourceId, isProviderSourceOrder } from "../../domain/providers/provider-config.js";
 import type { EditImageProviderInput, ImageProviderInput } from "../../infrastructure/providers/image-provider.js";
+import { parseEditMask } from "./edit-mask.js";
 import { errorResponse, type ErrorResponseBody, type ParseResult } from "./errors.js";
 
 const MAX_PROJECT_SNAPSHOT_BYTES = 100 * 1024 * 1024;
@@ -60,15 +61,10 @@ function sanitizeHeaderValue(value: string | null): string {
 }
 
 export function parseGeneratePayload(input: unknown): ParseResult<ImageProviderInput> {
-  const base = parseBaseImagePayload(input);
-  if (!base.ok) {
-    return base;
+  if (isRecord(input) && input.mask !== undefined) {
+    return { ok: false, error: errorResponse("invalid_mask", "蒙版只能用于单张原图编辑。") };
   }
-
-  return {
-    ok: true,
-    value: base.value
-  };
+  return parseBaseImagePayload(input);
 }
 
 export function parseCodexPollPayload(input: unknown): ParseResult<{ deviceAuthId: string; userCode: string }> {
@@ -112,7 +108,34 @@ export async function parseEditPayload(
     };
   }
 
-  if (input.referenceImages === undefined && input.referenceImage === undefined && (input.referenceAssetIds || input.referenceAssetId)) {
+  const storedOnly = input.referenceImages === undefined && input.referenceImage === undefined;
+  if (input.mask !== undefined) {
+    const sources = storedOnly ? input.referenceAssetIds ?? [input.referenceAssetId] : input.referenceImages ?? [input.referenceImage];
+    if (!Array.isArray(sources) || sources.length !== 1 || !sources[0]) {
+      return { ok: false, error: errorResponse("invalid_mask", "蒙版重绘需要且仅支持一张原图。") };
+    }
+  }
+
+  const parsed = await parseEditReferences(input, base.value, storedOnly);
+  if (!parsed.ok || input.mask === undefined) return parsed;
+  const { referenceImages, referenceAssetId } = parsed.value;
+  const result = await parseEditMask(input.mask, referenceImages[0], storedOnly ? undefined : referenceAssetId);
+  if (!result.ok) return result;
+  const { mask, orientedReference } = result.value;
+  if (!orientedReference) return { ok: true, value: { ...parsed.value, mask } };
+
+  // Without an asset ID the queue would persist the provider's rotated copy as the original.
+  const id = referenceAssetId ?? (await saveReferenceImageInput(referenceImages[0])).id;
+  return { ok: true, value: {
+    ...parsed.value, mask, referenceImage: orientedReference, referenceImages: [orientedReference],
+    referenceAssetId: id, referenceAssetIds: [id]
+  } };
+}
+
+async function parseEditReferences(
+  input: Record<string, unknown>, base: ImageProviderInput, storedOnly: boolean
+): Promise<ParseResult<EditImageProviderInput>> {
+  if (storedOnly && (input.referenceAssetIds || input.referenceAssetId)) {
     const ids = parseReferenceAssetIds(input);
     if (!ids.ok) return ids;
     if (!ids.value.length) return { ok: false, error: errorResponse("invalid_request", "缺少参考图像。") };
@@ -129,7 +152,7 @@ export async function parseEditPayload(
       });
     }
     return { ok: true, value: {
-      ...base.value, referenceImages, referenceImage: referenceImages[0],
+      ...base, referenceImages, referenceImage: referenceImages[0],
       referenceAssetIds: ids.value, referenceAssetId: ids.value[0]
     } };
   }
@@ -156,7 +179,7 @@ export async function parseEditPayload(
   return {
     ok: true,
     value: {
-      ...base.value,
+      ...base,
       referenceImages: referenceImages.value,
       referenceImage: referenceImages.value[0],
       referenceAssetIds: referenceAssetIds.value.length > 0 ? referenceAssetIds.value : undefined,
@@ -539,7 +562,7 @@ function parseLocalOpenAIProviderConfig(input: unknown): ParseResult<SaveLocalOp
   };
 }
 
-function parseBaseImagePayload(input: unknown): ParseResult<ImageProviderInput> {
+export function parseBaseImagePayload(input: unknown): ParseResult<ImageProviderInput> {
   if (!isRecord(input)) {
     return {
       ok: false,

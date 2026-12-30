@@ -3,7 +3,7 @@ import type { BigIntStats } from "node:fs";
 import { lstat, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import sharp from "sharp";
-import { getStoredAssetFile, readStoredAsset } from "../generation/image-generation.js";
+import { getStoredAssetFile, readStoredAsset, type StoredAssetFile } from "../generation/image-generation.js";
 import { runtimePaths } from "../../infrastructure/runtime.js";
 
 const PREVIEW_WIDTHS = [256, 512, 1024];
@@ -23,7 +23,10 @@ export type PreviewWidthResult =
 export interface StoredAssetPreview {
   bytes: Buffer;
   width: number;
+  etag: string;
 }
+
+const inFlight = new Map<string, Promise<StoredAssetPreview | undefined>>();
 
 export function parsePreviewWidth(value: string | undefined): PreviewWidthResult {
   const requestedWidth = value && /^\d+$/u.test(value) ? Number(value) : NaN;
@@ -63,16 +66,40 @@ export async function readStoredAssetPreview(assetId: string, width: number): Pr
     return undefined;
   }
 
-  const statSource = () => lstat(file.filePath, { bigint: true }).catch(() => undefined);
-  const source = await statSource();
+  const source = await statSource(file.filePath);
   if (source && !source.isFile()) {
     return undefined;
   }
 
-  const path = source && cacheable ? previewPath(file.id, file.filePath, source, width) : undefined;
+  if (!source || !cacheable) {
+    return loadPreview(file, width, source);
+  }
+
+  const path = previewPath(file.id, file.filePath, source, width);
+  const pending = inFlight.get(path);
+  if (pending) {
+    return pending;
+  }
+  const task = loadPreview(file, width, source, path).finally(() => {
+    inFlight.delete(path);
+  });
+  inFlight.set(path, task);
+  return task;
+}
+
+function statSource(path: string) {
+  return lstat(path, { bigint: true }).catch(() => undefined);
+}
+
+async function loadPreview(
+  file: StoredAssetFile,
+  width: number,
+  source: BigIntStats | undefined,
+  path?: string
+): Promise<StoredAssetPreview | undefined> {
   let bytes = path ? await readCachedPreview(path) : undefined;
   if (!bytes) {
-    const asset = await readStoredAsset(assetId);
+    const asset = await readStoredAsset(file.id);
     if (!asset || asset.file.filePath !== file.filePath) {
       return undefined;
     }
@@ -86,15 +113,20 @@ export async function readStoredAssetPreview(assetId: string, width: number): Pr
     }
   }
 
-  const current = source && (await statSource());
-  const changed = source && (!current || fileVersion(current) !== fileVersion(source));
-  if (changed || getStoredAssetFile(assetId)?.filePath !== file.filePath) {
+  const current = await statSource(file.filePath);
+  const version = current && fileVersion(current);
+  const changed = source && version !== fileVersion(source);
+  if (changed || getStoredAssetFile(file.id)?.filePath !== file.filePath) {
     if (path) {
       await rm(path, { force: true });
     }
     return undefined;
   }
-  return { bytes, width };
+  const digest = createHash("sha256")
+    .update(`${width}:${version ?? ""}\0`)
+    .update(bytes)
+    .digest("base64url");
+  return { bytes, width, etag: `"${digest}"` };
 }
 
 async function isLocalDirectory(path: string): Promise<boolean> {

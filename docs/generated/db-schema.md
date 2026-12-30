@@ -180,6 +180,15 @@ Stores one generation request and its overall status.
 | `completed_at` | text | ISO timestamp of the terminal transition, including cancellation or interruption. Nullable for legacy records. |
 | `deleted_slots` | integer | Bit mask of successful slots removed during a running task. Recovery skips these slots. |
 
+## `generation_masks`
+
+Only masked edits have a row. The history API returns `hasMask` without loading the PNG.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `generation_id` | text | Primary key. References `generation_records.id` with cascade delete. |
+| `png` | blob | Required PNG under 4 MiB. Fully transparent pixels mark the edit region. |
+
 ## `generation_outputs`
 
 Stores individual output status and asset linkage for a generation.
@@ -205,9 +214,19 @@ Stores multiple reference assets used by one generation.
 | `position` | integer | Required reference ordering. |
 | `created_at` | text | Required ISO timestamp. |
 
+## `reference_origins`
+
+When an output is deleted, this table links its asset to the generating record only if another generation references the asset and the record has input images. The gallery reads parent asset IDs from the existing references. Older deletions have no backfill.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `asset_id` | text | Primary key. References `assets.id` with cascade delete. |
+| `generation_id` | text | Required reference to `generation_records.id` with cascade delete. |
+
 ## Relations
 
 - `generation_records` has many `generation_outputs`.
+- `generation_records` has at most one `generation_masks` row.
 - `generation_records` has many `generation_reference_assets`.
 - `generation_records.reference_asset_id` optionally references `assets.id`.
 - `generation_outputs.generation_id` references `generation_records.id` with cascade delete.

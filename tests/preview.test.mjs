@@ -44,8 +44,8 @@ async function asset(id, bytes = red, extra = {}) {
   return path;
 }
 
-function request(id, size = 256) {
-  return app.request(`/api/assets/${encodeURIComponent(id)}/preview?width=${encodeURIComponent(size)}`);
+function request(id, size = 256, init) {
+  return app.request(`/api/assets/${encodeURIComponent(id)}/preview?width=${encodeURIComponent(size)}`, init);
 }
 
 async function preview(id, size) {
@@ -74,13 +74,80 @@ test("every integer width maps to the smallest supported bucket; invalid inputs 
 test("warm requests skip original reads while concurrent misses return complete images", async (t) => {
   await asset("hot");
   const reads = t.mock.method(LocalAssetStorageAdapter.prototype, "getObject");
-  const results = await Promise.all(Array.from({ length: 8 }, () => preview("hot", 255)));
-  assert.ok(reads.mock.callCount() > 0);
+  const renders = t.mock.method(sharp.prototype, "toBuffer");
+  const results = await Promise.all(Array.from({ length: 8 }, (_, i) => preview("hot", 255 + i % 2)));
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(renders.mock.callCount(), 1);
   reads.mock.resetCalls();
   const hit = await preview("hot", 256);
   for (const bytes of results) assert.deepEqual(bytes, hit);
   assert.equal(reads.mock.callCount(), 0);
+  assert.equal(renders.mock.callCount(), 1);
   assert.match((await request("hot")).headers.get("cache-control"), /no-cache|no-store/);
+});
+
+test("aborting one request does not cancel the same preview for another caller", async (t) => {
+  await asset("abort");
+  const controller = new AbortController();
+  const get = LocalAssetStorageAdapter.prototype.getObject;
+  const reads = t.mock.method(LocalAssetStorageAdapter.prototype, "getObject", async function (input) {
+    controller.abort();
+    return get.call(this, input);
+  });
+  const [first, other] = await Promise.allSettled([
+    request("abort", 256, { signal: controller.signal }),
+    preview("abort")
+  ]);
+  assert.ok(controller.signal.aborted);
+  if (first.status === "rejected") assert.equal(first.reason.name, "AbortError");
+  assert.equal(other.status, "fulfilled");
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(other.value, await preview("abort"));
+});
+
+test("failed processing can be retried for the same source version", async (t) => {
+  await asset("retry");
+  const render = t.mock.method(sharp.prototype, "toBuffer");
+  render.mock.mockImplementationOnce(async () => { throw new Error("transient failure"); });
+  const isolated = new Hono();
+  isolated.onError(() => new Response(null, { status: 500 }));
+  registerAssetRoutes(isolated);
+  assert.equal((await isolated.request("/api/assets/retry/preview?width=256")).status, 500);
+  assert.equal((await sharp(await preview("retry")).metadata()).width, 256);
+  assert.equal(render.mock.callCount(), 2);
+});
+
+test("only a matching preview returns a bodyless 304 with private cache headers", async (t) => {
+  const path = await asset("conditional");
+  const first = await request("conditional");
+  const tag = first.headers.get("etag");
+  assert.match(tag, /^"[^"]+"$/);
+  const check = (value, size = 256) => request("conditional", size, { headers: { "If-None-Match": value } });
+  const reads = t.mock.method(LocalAssetStorageAdapter.prototype, "getObject");
+  for (const value of [tag, `"old", W/${tag}, "other"`, "*"]) {
+    const hit = await check(value, 255);
+    assert.equal(hit.status, 304);
+    assert.equal(hit.body, null);
+    assert.equal(hit.headers.get("etag"), tag);
+    assert.equal(hit.headers.get("cache-control"), "private, no-cache");
+  }
+  const miss = await check('"other"');
+  assert.equal(miss.status, 200);
+  assert.deepEqual(await miss.arrayBuffer(), await first.arrayBuffer());
+  assert.equal(reads.mock.callCount(), 0);
+  assert.equal((await check("*", 0)).status, 400);
+  const larger = await check(tag, 512);
+  assert.equal(larger.status, 200);
+  assert.notEqual(larger.headers.get("etag"), tag);
+  await writeFile(path, blue);
+  const replaced = await check(tag);
+  assert.equal(replaced.status, 200);
+  assert.notEqual(replaced.headers.get("etag"), tag);
+  const pixels = await sharp(Buffer.from(await replaced.arrayBuffer())).raw().toBuffer();
+  assert.ok(pixels[2] > 240 && pixels[0] < 15);
+  await rm(path);
+  assert.equal((await check(replaced.headers.get("etag"))).status, 404);
+  assert.equal((await check("*")).status, 404);
 });
 
 test("IDs with colliding cache prefixes stay independent and truncated previews regenerate", async () => {
@@ -100,12 +167,15 @@ test("a RIFF length tag alone does not make a cached file a valid WebP", async (
   const expected = await preview("malformed");
   const directory = join(dir, "asset-previews");
   const name = (await readdir(directory)).find(entry => entry.startsWith("malformed-"));
+  const tag = (await request("malformed")).headers.get("etag");
   for (const length of [16, 28, expected.length]) {
     const broken = Buffer.alloc(length);
     broken.write("RIFF");
     broken.writeUInt32LE(length - 8, 4);
     broken.write("WEBP", 8);
     await writeFile(join(directory, name), broken);
+    assert.equal((await request("malformed", 256, { headers: { "If-None-Match": tag } })).status, 304);
+    assert.deepEqual(await readFile(join(directory, name)), expected);
     assert.deepEqual(await preview("malformed"), expected);
   }
 });
@@ -126,6 +196,27 @@ test("overwrites and replacements preserve current pixels even with the same len
       const pixels = await sharp(await preview("version", size)).raw().toBuffer();
       assert.ok(i % 2 ? pixels[2] > 240 && pixels[0] < 15 : pixels[0] > 240 && pixels[2] < 15, `step ${i}, width ${size}`);
     }
+  }
+});
+
+test("a replacement and other widths never join an older in-flight preview", async (t) => {
+  const path = await asset("overlap");
+  const get = LocalAssetStorageAdapter.prototype.getObject;
+  const reads = t.mock.method(LocalAssetStorageAdapter.prototype, "getObject");
+  let fresh;
+  reads.mock.mockImplementationOnce(async function (input) {
+    const original = await get.call(this, input);
+    await writeFile(path + ".new", blue);
+    await rename(path + ".new", path);
+    fresh = await Promise.all([preview("overlap", 256), preview("overlap", 512)]);
+    return original;
+  });
+  assert.equal((await request("overlap")).status, 404);
+  assert.equal(reads.mock.callCount(), 3);
+  for (const [index, bytes] of fresh.entries()) {
+    const { data, info } = await sharp(bytes).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(info.width, [256, 512][index]);
+    assert.ok(data[2] > 240 && data[0] < 15);
   }
 });
 

@@ -1,5 +1,5 @@
-import { ChevronDown, ClipboardPaste, Cloud, Copy, Download, MapPin, RotateCcw, XCircle } from "lucide-react";
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { ChartColumn, ChevronDown, ClipboardPaste, Cloud, Copy, Download, MapPin, RotateCcw, XCircle } from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useReducer, useState } from "react";
 import type { GenerationRecord, GenerationStatus, ProviderConfigResponse, ProviderSourceId } from "@gpt-image-canvas/shared";
 import { useI18n } from "../../shared/i18n";
 import { retryProvider } from "./generationFlow";
@@ -20,11 +20,13 @@ interface TaskCenterProps {
 
 const statuses: GenerationStatus[] = ["pending", "running", "succeeded", "partial", "failed", "cancelled"];
 const collapsedLimit = 3;
+const GenerationStatsDialog = lazy(() => import("./GenerationStatsDialog"));
 
 export function TaskCenter({ records, sources, compact = false, ...actions }: TaskCenterProps) {
   const { t } = useI18n();
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState(false);
+  const [showStats, setShowStats] = useState(false);
   const visible = compact
     ? expanded ? records : records.slice(0, collapsedLimit)
     : filter ? records.filter((record) => record.status === filter) : records;
@@ -53,9 +55,18 @@ export function TaskCenter({ records, sources, compact = false, ...actions }: Ta
               {statuses.map((status) => <option key={status} value={status}>{t("statusLabel", { status })}</option>)}
             </select>
             <Concurrency />
+            <button type="button" className="history-icon-action" data-testid="generation-stats-open"
+              aria-haspopup="dialog" aria-label={t("statsTitle")} title={t("statsTitle")} onClick={() => setShowStats(true)}>
+              <ChartColumn size={17} aria-hidden="true" />
+            </button>
           </>
         )}
       </div>
+      {!compact && showStats && (
+        <Suspense fallback={<p role="status">{t("statsLoading")}</p>}>
+          <GenerationStatsDialog sources={sources} onClose={() => setShowStats(false)} />
+        </Suspense>
+      )}
       {!visible.length && <p role="status" className="py-4">{t(records.length ? "taskNoMatch" : "generationEmptyHistory")}</p>}
       {visible.map((record) => (
         <TaskRow key={record.id} record={record} compact={compact} sources={available} {...actions} />

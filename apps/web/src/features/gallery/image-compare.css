@@ -1,0 +1,262 @@
+.image-compare {
+  position: fixed;
+  inset: 0;
+  width: min(1180px, 96vw);
+  height: 92dvh;
+  max-width: 100%;
+  max-height: 100%;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper-panel);
+  color: var(--ink);
+  box-shadow: var(--shadow-lift);
+  font: 0.875rem/1.4 var(--font-ui);
+}
+
+.image-compare::backdrop {
+  background: rgb(15 13 10 / 0.68);
+}
+
+.image-compare__panel {
+  display: grid;
+  height: 100%;
+  grid-template-rows: auto auto minmax(5rem, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.image-compare header,
+.image-compare footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.25rem 0.75rem;
+}
+
+.image-compare header {
+  border-bottom: 1px solid var(--line);
+}
+
+.image-compare h2 {
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.image-compare footer {
+  justify-content: center;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+}
+
+.image-compare output {
+  width: 4rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.image-compare button {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.625rem;
+  border-radius: 6px;
+  color: var(--ink);
+  transition: background-color var(--motion-duration-control), transform var(--motion-duration-control);
+}
+
+.image-compare button svg {
+  width: 19px;
+  height: 19px;
+}
+
+.image-compare button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.image-compare button[aria-pressed="true"] {
+  background: var(--focus-soft);
+  box-shadow: inset 0 0 0 1px var(--focus);
+}
+
+.image-compare__labels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0 0.875rem;
+}
+
+.image-compare__labels button {
+  grid-area: 1 / 2;
+}
+
+.image-compare__labels span {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+}
+
+.image-compare__labels span:last-of-type {
+  justify-content: flex-end;
+}
+
+.image-compare__labels strong {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--muted-ink);
+}
+
+.image-compare__labels bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-compare__viewport {
+  position: relative;
+  display: grid;
+  place-items: center;
+  container-type: size;
+  background: var(--paper);
+}
+
+.image-compare__stage {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+}
+
+.image-compare__layer,
+.image-compare__drag,
+.image-compare__stage input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.image-compare__layer img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+/* The native track covers the image. Keep thumb travel aligned with the visible divider. */
+.image-compare__stage input {
+  appearance: none;
+  opacity: 0;
+  cursor: ew-resize;
+}
+
+.image-compare__stage input::-webkit-slider-thumb {
+  appearance: none;
+  width: 1px;
+  height: 100%;
+}
+
+.image-compare__stage input::-moz-range-thumb {
+  width: 1px;
+  border: 0;
+}
+
+.image-compare__stage:has(:focus-visible) {
+  outline: 3px solid var(--focus);
+  outline-offset: -3px;
+}
+
+.image-compare__drag {
+  cursor: grab;
+}
+
+.image-compare__drag:active {
+  cursor: grabbing;
+}
+
+.image-compare__divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+  background: white;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5);
+  pointer-events: none;
+}
+
+.image-compare__divider svg {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 36px;
+  height: 36px;
+  padding: 6px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  color: var(--ink);
+  background: var(--paper-panel);
+  box-shadow: 0 1px 6px rgb(0 0 0 / 0.4);
+}
+
+.image-compare__status {
+  position: absolute;
+  text-align: center;
+  color: var(--muted-ink);
+}
+
+.image-compare__status button {
+  margin-inline-start: 0.5rem;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-panel);
+}
+
+@media (hover: hover) {
+  .image-compare button:not(:disabled):hover {
+    background: var(--focus-soft);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .image-compare button:not(:disabled):active {
+    transform: scale(var(--motion-scale-press));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .image-compare button {
+    transition: none;
+  }
+}
+
+@media (max-width: 640px), (max-height: 480px) {
+  .image-compare {
+    width: 100%;
+    height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+
+  .image-compare header,
+  .image-compare footer {
+    padding: 0 0.5rem;
+  }
+
+  .image-compare__labels {
+    padding: 0 0.5rem;
+    gap: 0.25rem;
+  }
+}

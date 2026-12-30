@@ -3,7 +3,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../../infrastructure/database.js";
 import { runtimePaths } from "../../infrastructure/runtime.js";
-import { agentConversations, assets, generationOutputs, generationRecords, generationReferenceAssets, projects, promptFavorites } from "../../infrastructure/schema.js";
+import { agentConversations, assets, generationOutputs, generationRecords, generationReferenceAssets, projects, promptFavorites, referenceOrigins } from "../../infrastructure/schema.js";
 
 type CleanupRequest =
   | { kind: "gallery" | "canvas"; ids: string[] }
@@ -47,8 +47,19 @@ function removeOutputs(request: CleanupRequest, canvas: Set<string> | undefined)
   const ids = sync ? request.ids.filter((id) => canvas && !canvas.has(id)) : request.ids;
   if (!ids.length) return [];
   const column = sync ? generationOutputs.assetId : generationOutputs.id;
-  return db.delete(generationOutputs)
-    .where(and(eq(generationOutputs.status, "succeeded"), inArray(column, idList(ids))))
+  const selected = and(eq(generationOutputs.status, "succeeded"), inArray(column, idList(ids)));
+  // Keep only the link needed to trace a reference through a removed output.
+  db.run(sql`
+    insert into ${referenceOrigins} (asset_id, generation_id)
+    select asset_id, generation_id from ${generationOutputs}
+    where ${selected}
+      and (asset_id in (select asset_id from ${generationReferenceAssets})
+        or asset_id in (select reference_asset_id from ${generationRecords} where reference_asset_id is not null))
+      and (generation_id in (select generation_id from ${generationReferenceAssets})
+        or generation_id in (select id from ${generationRecords} where reference_asset_id is not null))
+    on conflict(asset_id) do nothing
+  `);
+  return db.delete(generationOutputs).where(selected)
     .returning({ id: generationOutputs.id, assetId: generationOutputs.assetId }).all();
 }
 

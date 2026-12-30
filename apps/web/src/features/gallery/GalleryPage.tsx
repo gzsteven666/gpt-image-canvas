@@ -7,6 +7,8 @@ import {
   Copy,
   Download,
   Check,
+  GitFork,
+  Images,
   ImageIcon,
   Loader2,
   Maximize2,
@@ -25,18 +27,30 @@ import {
   STYLE_PRESETS,
   type GalleryBatchDeleteRequest,
   type GalleryExportRequest,
-  type GalleryImageItem,
-  type GalleryResponse
+  type GalleryImageItem
 } from "@gpt-image-canvas/shared";
-import { localizedApiErrorMessage, useI18n, type Locale, type Translate } from "../../shared/i18n";
+import { useI18n, type Translate } from "../../shared/i18n";
 import { assetDownloadUrl, assetPreviewUrl } from "../../shared/api/assets";
+import { GalleryFilterBar } from "./GalleryFilters";
+import { actualSize, filterGallery, galleryBatchSize, indexGallery, matchSelection, type GalleryFilters } from "./gallery-model";
+import { ImageCompareDialog } from "./ImageCompareDialog";
+import { readGalleryError, useGallery } from "./useGallery";
+import { VersionTreeDialog } from "./VersionTreeDialog";
 
 interface GalleryPageProps {
   onDeleted: (outputId: string) => void;
   onReuse: (item: GalleryImageItem) => void;
+  onContinue?: (source: GalleryImageItem | string) => void;
 }
 
+type GalleryDialog =
+  | { kind: "detail" | "versions"; item: GalleryImageItem }
+  | { kind: "delete"; item: GalleryImageItem; fromDetail: boolean }
+  | { kind: "bulkDelete" }
+  | { kind: "compare"; before: GalleryImageItem; after: GalleryImageItem };
+
 interface GalleryActionHandlers {
+  onVersions: (item: GalleryImageItem) => void;
   onCopy: (item: GalleryImageItem) => void;
   onDelete: (item: GalleryImageItem) => void;
   onDownload: (item: GalleryImageItem) => void;
@@ -49,96 +63,59 @@ interface GallerySelectionHandlers {
   selectedOutputIds: Set<string>;
 }
 
-export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
+export function GalleryPage({ onDeleted, onReuse, onContinue }: GalleryPageProps) {
   const { locale, t } = useI18n();
-  const [items, setItems] = useState<GalleryImageItem[]>([]);
-  const [query, setQuery] = useState("");
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState("");
+  const { items, setItems, isLoading, error, setError } = useGallery();
+  const [filters, setFilters] = useState<GalleryFilters>({});
+  const [limit, setLimit] = useState(galleryBatchSize);
   const [statusMessage, setStatusMessage] = useState("");
   const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
-  const [selectedItem, setSelectedItem] = useState<GalleryImageItem | null>(null);
-  const [pendingDeleteItem, setPendingDeleteItem] = useState<GalleryImageItem | null>(null);
+  const [dialog, setDialog] = useState<GalleryDialog | null>(null);
+  const [versionsStale, setVersionsStale] = useState(false);
   const [deletingOutputId, setDeletingOutputId] = useState<string | null>(null);
-  const [pendingBulkDelete, setPendingBulkDelete] = useState(false);
   const [isDeletingSelected, setIsDeletingSelected] = useState(false);
   const [copiedOutputId, setCopiedOutputId] = useState<string | null>(null);
   const [exportMode, setExportMode] = useState(false);
-  const [selectedExportOutputIds, setSelectedExportOutputIds] = useState<string[]>([]);
+  const [selection, setSelectedExportOutputIds] = useState<string[]>([]);
   const [isExporting, setIsExporting] = useState(false);
   const statusTimerRef = useRef<number | undefined>();
   const copiedTimerRef = useRef<number | undefined>();
 
-  useEffect(() => {
-    const controller = new AbortController();
+  const galleryContent = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
-    async function loadGallery(): Promise<void> {
-      setIsLoading(true);
-      setError("");
+  function openDialog(next: GalleryDialog) {
+    if (!dialog && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
+    setDialog(next);
+  }
 
-      try {
-        const response = await fetch("/api/gallery", {
-          signal: controller.signal
-        });
-        if (!response.ok) {
-          throw new Error(await readGalleryError(response, locale, t));
-        }
-
-        const body = (await response.json()) as GalleryResponse;
-        if (!Array.isArray(body.items)) {
-          throw new Error(t("galleryServiceInvalidData"));
-        }
-
-        if (!controller.signal.aborted) {
-          setItems(body.items);
-        }
-      } catch (loadError) {
-        if (!controller.signal.aborted) {
-          setError(loadError instanceof Error ? loadError.message : t("galleryLoadFailed"));
-        }
-      } finally {
-        if (!controller.signal.aborted) {
-          setIsLoading(false);
-        }
-      }
-    }
-
-    void loadGallery();
-
-    return () => {
-      controller.abort();
-    };
-  }, [locale, t]);
+  function closeDialog() {
+    setDialog(current => current?.kind === "delete" && current.fromDetail ? { kind: "detail", item: current.item } : null);
+  }
 
   useEffect(() => {
-    if (!selectedItem && !pendingDeleteItem && !pendingBulkDelete) {
+    const content = galleryContent.current;
+    if (!dialog) {
+      if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+      opener.current = null;
       return;
     }
-
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== "Escape") {
-        return;
-      }
-
+    if (!content) return;
+    content.inert = true;
+    if (dialog.kind === "versions" || dialog.kind === "compare") {
+      return () => { content.inert = false; };
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
       event.preventDefault();
-      if (pendingDeleteItem) {
-        setPendingDeleteItem(null);
-        return;
-      }
-
-      if (pendingBulkDelete) {
-        setPendingBulkDelete(false);
-        return;
-      }
-
-      setSelectedItem(null);
+      closeDialog();
     };
-
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      content.inert = false;
     };
-  }, [pendingBulkDelete, pendingDeleteItem, selectedItem]);
+  }, [dialog]);
 
   useEffect(() => {
     return () => {
@@ -147,24 +124,15 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
     };
   }, []);
 
-  const filteredItems = useMemo(() => {
-    const normalizedQuery = normalizeSearchText(query);
-    if (!normalizedQuery) {
-      return items;
-    }
-
-    return items.filter((item) => normalizeSearchText(item.prompt).includes(normalizedQuery));
-  }, [items, query]);
-  const itemOutputIdSet = useMemo(() => new Set(items.map((item) => item.outputId)), [items]);
+  const index = useMemo(() => indexGallery(items), [items]);
+  const filteredItems = useMemo(() => filterGallery(index, filters), [index, filters]);
+  const selectedItems = useMemo(() => matchSelection(filteredItems, selection), [filteredItems, selection]);
+  const selectedExportOutputIds = useMemo(() => selectedItems.map(item => item.outputId), [selectedItems]);
   const selectedExportOutputIdSet = useMemo(() => new Set(selectedExportOutputIds), [selectedExportOutputIds]);
-  const filteredExportOutputIds = useMemo(() => filteredItems.map((item) => item.outputId), [filteredItems]);
-  const selectedFilteredExportCount = useMemo(
-    () => filteredExportOutputIds.filter((outputId) => selectedExportOutputIdSet.has(outputId)).length,
-    [filteredExportOutputIds, selectedExportOutputIdSet]
-  );
-  const featuredItem = filteredItems[0] ?? null;
-  const gridItems = featuredItem ? filteredItems.slice(1) : filteredItems;
+  const featuredItem = filteredItems[0];
+  const gridItems = filteredItems.slice(1, limit);
   const actionHandlers: GalleryActionHandlers = {
+    onVersions: item => openDialog({ kind: "versions", item }),
     onCopy: (item) => void copyPrompt(item),
     onDelete: requestDelete,
     onDownload: downloadItem,
@@ -177,11 +145,13 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
   };
 
   useEffect(() => {
-    setSelectedExportOutputIds((current) => {
-      const next = current.filter((outputId) => itemOutputIdSet.has(outputId));
-      return next.length === current.length ? current : next;
-    });
-  }, [itemOutputIdSet]);
+    if (selection.length !== selectedExportOutputIds.length) setSelectedExportOutputIds(selectedExportOutputIds);
+  }, [selection, selectedExportOutputIds]);
+
+  function changeFilters(next: GalleryFilters) {
+    setFilters(next);
+    setLimit(galleryBatchSize);
+  }
 
   function showStatus(message: string): void {
     window.clearTimeout(statusTimerRef.current);
@@ -207,7 +177,6 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
   function closeExportMode(): void {
     setExportMode(false);
     setSelectedExportOutputIds([]);
-    setPendingBulkDelete(false);
     setError("");
   }
 
@@ -226,13 +195,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
   function selectFilteredExportItems(): void {
     setError("");
     setExportMode(true);
-    setSelectedExportOutputIds((current) => {
-      const next = new Set(current);
-      filteredExportOutputIds.forEach((outputId) => {
-        next.add(outputId);
-      });
-      return Array.from(next);
-    });
+    setSelectedExportOutputIds(filteredItems.map(item => item.outputId));
   }
 
   function clearExportSelection(): void {
@@ -294,12 +257,12 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
     }
 
     setError("");
-    setPendingBulkDelete(true);
+    openDialog({ kind: "bulkDelete" });
   }
 
   async function deleteSelectedItems(): Promise<void> {
     if (selectedExportOutputIds.length === 0) {
-      setPendingBulkDelete(false);
+      setDialog(null);
       setError(t("galleryBulkDeleteSelectAtLeastOne"));
       return;
     }
@@ -328,11 +291,11 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
         ? body.deletedOutputIds.filter((outputId): outputId is string => typeof outputId === "string")
         : selectedExportOutputIds;
       const deletedOutputIdSet = new Set(deletedOutputIds);
+      setVersionsStale(true);
       setItems((current) => current.filter((galleryItem) => !deletedOutputIdSet.has(galleryItem.outputId)));
-      setSelectedItem((current) => (current && deletedOutputIdSet.has(current.outputId) ? null : current));
       setCopiedOutputId((current) => (current && deletedOutputIdSet.has(current) ? null : current));
       setSelectedExportOutputIds((current) => current.filter((outputId) => !deletedOutputIdSet.has(outputId)));
-      setPendingBulkDelete(false);
+      setDialog(current => current?.kind === "bulkDelete" ? null : current);
       deletedOutputIds.forEach(onDeleted);
       showStatus(t("galleryBulkDeleted", { count: deletedOutputIds.length }));
     } catch (deleteError) {
@@ -364,7 +327,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
 
   function requestDelete(item: GalleryImageItem): void {
     setError("");
-    setPendingDeleteItem(item);
+    openDialog({ kind: "delete", item, fromDetail: dialog?.kind === "detail" });
   }
 
   async function deleteItem(item: GalleryImageItem): Promise<void> {
@@ -379,11 +342,11 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
         throw new Error(await readGalleryError(response, locale, t));
       }
 
+      setVersionsStale(true);
       setItems((current) => current.filter((galleryItem) => galleryItem.outputId !== item.outputId));
-      setSelectedItem((current) => (current?.outputId === item.outputId ? null : current));
       setCopiedOutputId((current) => (current === item.outputId ? null : current));
       setSelectedExportOutputIds((current) => current.filter((outputId) => outputId !== item.outputId));
-      setPendingDeleteItem(null);
+      setDialog(current => current?.kind === "delete" && current.item.outputId === item.outputId ? null : current);
       onDeleted(item.outputId);
       showStatus(t("galleryDeleted"));
     } catch (deleteError) {
@@ -395,7 +358,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
 
   return (
     <main className="gallery-page app-view" data-testid="gallery-page">
-      <div className="gallery-page__inner">
+      <div className="gallery-page__inner" ref={galleryContent}>
         <header className="gallery-header">
           <div className="gallery-header__copy">
             <p className="gallery-kicker">
@@ -417,7 +380,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
             onClick={exportMode ? closeExportMode : openExportMode}
           >
             <Archive className="size-4" aria-hidden="true" />
-            {exportMode ? t("galleryExportExit") : t("galleryExportMode")}
+            {exportMode ? t("gallerySelectionExit") : t("gallerySelectionMode")}
           </button>
           <div className="gallery-search" role="search">
             <Search className="size-4" aria-hidden="true" />
@@ -428,11 +391,14 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
               id="gallery-search-input"
               name="gallery-search"
               placeholder={t("gallerySearchPlaceholder")}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              type="search"
+              value={filters.query ?? ""}
+              onChange={event => changeFilters({ ...filters, query: event.target.value })}
             />
           </div>
         </header>
+
+        <GalleryFilterBar count={filteredItems.length} filters={filters} index={index} onChange={changeFilters} />
 
         {error ? (
           <div className="gallery-alert gallery-alert--error" data-testid="gallery-error" role="alert">
@@ -450,11 +416,11 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
         {exportMode ? (
           <GalleryExportBar
             filteredCount={filteredItems.length}
-            filteredSelectedCount={selectedFilteredExportCount}
             isExporting={isExporting}
             isDeleting={isDeletingSelected}
             selectedCount={selectedExportOutputIds.length}
             onClear={clearExportSelection}
+            onCompare={() => openDialog({ kind: "compare", before: selectedItems[0], after: selectedItems[1] })}
             onDelete={requestDeleteSelectedItems}
             onExport={() => void exportSelectedItems()}
             onSelectFiltered={selectFilteredExportItems}
@@ -471,7 +437,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
             <ImageIcon className="size-7" aria-hidden="true" />
             <div>
               <p>{items.length === 0 ? t("galleryEmpty") : t("galleryNoMatches")}</p>
-              <span>{items.length === 0 ? t("galleryEmptyHint") : t("galleryNoMatchesHint")}</span>
+              {items.length === 0 ? <span>{t("galleryEmptyHint")}</span> : null}
             </div>
           </div>
         ) : (
@@ -482,7 +448,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
                 deleting={deletingOutputId === featuredItem.outputId}
                 expanded={Boolean(expandedPrompts[featuredItem.outputId])}
                 item={featuredItem}
-                onOpen={setSelectedItem}
+                onOpen={item => openDialog({ kind: "detail", item })}
                 onTogglePrompt={togglePrompt}
                 selection={selectionHandlers}
                 {...actionHandlers}
@@ -498,7 +464,7 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
                     expanded={Boolean(expandedPrompts[item.outputId])}
                     item={item}
                     key={item.outputId}
-                    onOpen={setSelectedItem}
+                    onOpen={item => openDialog({ kind: "detail", item })}
                     onTogglePrompt={togglePrompt}
                     selection={selectionHandlers}
                     {...actionHandlers}
@@ -506,37 +472,58 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
                 ))}
               </div>
             ) : null}
+            {limit < filteredItems.length ? (
+              <button className="secondary-action gallery-load-more" type="button" onClick={() => setLimit(n => n + galleryBatchSize)}>
+                <ChevronDown className="size-4" aria-hidden="true" />
+                {t("galleryLoadMore", { count: Math.min(filteredItems.length - limit, galleryBatchSize) })}
+              </button>
+            ) : null}
           </>
         )}
       </div>
 
-      {selectedItem ? (
+      {dialog?.kind === "detail" ? (
         <GalleryDetailDialog
-          copied={copiedOutputId === selectedItem.outputId}
-          deleting={deletingOutputId === selectedItem.outputId}
-          item={selectedItem}
-          onClose={() => setSelectedItem(null)}
-          onCopy={() => void copyPrompt(selectedItem)}
-          onDelete={() => requestDelete(selectedItem)}
-          onDownload={() => downloadItem(selectedItem)}
-          onReuse={() => onReuse(selectedItem)}
+          copied={copiedOutputId === dialog.item.outputId}
+          deleting={deletingOutputId === dialog.item.outputId}
+          item={dialog.item}
+          onClose={closeDialog}
+          onCopy={() => void copyPrompt(dialog.item)}
+          onDelete={() => requestDelete(dialog.item)}
+          onDownload={() => downloadItem(dialog.item)}
+          onReuse={() => onReuse(dialog.item)}
+          onVersions={() => actionHandlers.onVersions(dialog.item)}
         />
       ) : null}
-
-      {pendingDeleteItem ? (
+      {dialog?.kind === "versions" ? (
+        <VersionTreeDialog
+          assetId={dialog.item.asset.id}
+          items={versionsStale ? undefined : items}
+          onClose={closeDialog}
+          onContinue={onContinue}
+          onReuse={onReuse}
+        />
+      ) : null}
+      {dialog?.kind === "compare" ? (
+        <ImageCompareDialog
+          before={{ src: dialog.before.asset.url, label: promptExcerpt(dialog.before.prompt) }}
+          after={{ src: dialog.after.asset.url, label: promptExcerpt(dialog.after.prompt) }}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {dialog?.kind === "delete" ? (
         <DeleteGalleryDialog
-          deleting={deletingOutputId === pendingDeleteItem.outputId}
-          item={pendingDeleteItem}
-          onCancel={() => setPendingDeleteItem(null)}
-          onConfirm={() => void deleteItem(pendingDeleteItem)}
+          deleting={deletingOutputId === dialog.item.outputId}
+          item={dialog.item}
+          onCancel={closeDialog}
+          onConfirm={() => void deleteItem(dialog.item)}
         />
       ) : null}
-
-      {pendingBulkDelete ? (
+      {dialog?.kind === "bulkDelete" ? (
         <DeleteGallerySelectionDialog
           count={selectedExportOutputIds.length}
           deleting={isDeletingSelected}
-          onCancel={() => setPendingBulkDelete(false)}
+          onCancel={closeDialog}
           onConfirm={() => void deleteSelectedItems()}
         />
       ) : null}
@@ -546,53 +533,61 @@ export function GalleryPage({ onDeleted, onReuse }: GalleryPageProps) {
 
 function GalleryExportBar({
   filteredCount,
-  filteredSelectedCount,
   isDeleting,
   isExporting,
   selectedCount,
   onClear,
+  onCompare,
   onDelete,
   onExport,
   onSelectFiltered
 }: {
   filteredCount: number;
-  filteredSelectedCount: number;
   isDeleting: boolean;
   isExporting: boolean;
   selectedCount: number;
   onClear: () => void;
+  onCompare: () => void;
   onDelete: () => void;
   onExport: () => void;
   onSelectFiltered: () => void;
 }) {
   const { t } = useI18n();
-  const allFilteredSelected = filteredCount > 0 && filteredSelectedCount === filteredCount;
+  const allFilteredSelected = selectedCount === filteredCount;
 
   return (
-    <div className="gallery-export-bar" role="region" aria-label={t("galleryExportBarLabel")}>
+    <div className="gallery-export-bar" role="region" aria-label={t("gallerySelectionMode")}>
       <div className="gallery-export-bar__summary" aria-live="polite">
         <span className="gallery-export-bar__mark" aria-hidden="true">
           <Archive className="size-4" />
         </span>
         <strong>{t("galleryExportSelectedCount", { count: selectedCount })}</strong>
-        <span>{t("galleryExportVisibleCount", { selected: filteredSelectedCount, total: filteredCount })}</span>
       </div>
       <div className="gallery-export-bar__actions">
         <button
           className="secondary-action gallery-export-bar__button h-10"
-          disabled={filteredCount === 0 || allFilteredSelected || isExporting}
+          disabled={allFilteredSelected || isExporting || isDeleting}
           type="button"
           onClick={onSelectFiltered}
         >
-          {t("galleryExportSelectVisible", { count: filteredCount })}
+          {t("gallerySelectMatched", { count: filteredCount })}
         </button>
         <button
           className="secondary-action gallery-export-bar__button h-10"
-          disabled={selectedCount === 0 || isExporting}
+          disabled={selectedCount === 0 || isExporting || isDeleting}
           type="button"
           onClick={onClear}
         >
           {t("galleryExportClear")}
+        </button>
+        <button
+          className="secondary-action gallery-export-bar__button h-10"
+          disabled={selectedCount !== 2 || isExporting || isDeleting}
+          type="button"
+          onClick={onCompare}
+        >
+          <Images className="size-4" aria-hidden="true" />
+          {t("galleryComparePair")}
         </button>
         <button
           className="danger-action gallery-export-bar__button h-10"
@@ -627,6 +622,7 @@ function FeaturedGalleryItem({
   onDownload,
   onOpen,
   onReuse,
+  onVersions,
   onTogglePrompt,
   selection
 }: {
@@ -693,6 +689,7 @@ function FeaturedGalleryItem({
             onDelete={onDelete}
             onDownload={onDownload}
             onReuse={onReuse}
+            onVersions={onVersions}
           />
         </div>
       </div>
@@ -710,6 +707,7 @@ function GalleryCard({
   onDownload,
   onOpen,
   onReuse,
+  onVersions,
   onTogglePrompt,
   selection
 }: {
@@ -770,6 +768,7 @@ function GalleryCard({
             onDelete={onDelete}
             onDownload={onDownload}
             onReuse={onReuse}
+            onVersions={onVersions}
           />
         </div>
       </div>
@@ -788,7 +787,7 @@ function GallerySelectToggle({
 }) {
   const { t } = useI18n();
   const excerpt = promptExcerpt(item.prompt);
-  const label = selected ? t("galleryActionDeselectExport", { excerpt }) : t("galleryActionSelectExport", { excerpt });
+  const label = selected ? t("galleryDeselectImage", { excerpt }) : t("gallerySelectImage", { excerpt });
 
   return (
     <button
@@ -814,7 +813,8 @@ function GalleryIconActions({
   onCopy,
   onDelete,
   onDownload,
-  onReuse
+  onReuse,
+  onVersions
 }: {
   copied: boolean;
   deleting: boolean;
@@ -825,6 +825,15 @@ function GalleryIconActions({
 
   return (
     <div className="gallery-card__actions">
+      <button
+        aria-label={`${t("galleryVersionTree")} · ${excerpt}`}
+        className="gallery-icon-action"
+        title={t("galleryVersionTree")}
+        type="button"
+        onClick={() => onVersions(item)}
+      >
+        <GitFork className="size-4" aria-hidden="true" />
+      </button>
       <button
         aria-label={copied ? t("galleryCopiedPrompt") : t("galleryActionCopyPrompt", { excerpt })}
         className="gallery-icon-action"
@@ -937,7 +946,8 @@ function GalleryDetailDialog({
   onCopy,
   onDelete,
   onDownload,
-  onReuse
+  onReuse,
+  onVersions
 }: {
   copied: boolean;
   deleting: boolean;
@@ -947,6 +957,7 @@ function GalleryDetailDialog({
   onDelete: () => void;
   onDownload: () => void;
   onReuse: () => void;
+  onVersions: () => void;
 }) {
   const [promptExpanded, setPromptExpanded] = useState(false);
   const { formatDateTime, t } = useI18n();
@@ -960,7 +971,7 @@ function GalleryDetailDialog({
             <h2 id="gallery-detail-title">{t("galleryDetailTitle")}</h2>
             <GalleryTags item={item} />
           </div>
-          <button aria-label={t("commonClose")} className="gallery-icon-action gallery-modal__close" type="button" onClick={onClose}>
+          <button autoFocus aria-label={t("commonClose")} className="gallery-icon-action gallery-modal__close" type="button" onClick={onClose}>
             <X className="size-4" aria-hidden="true" />
           </button>
         </header>
@@ -979,12 +990,16 @@ function GalleryDetailDialog({
           <aside className="gallery-modal__copy">
             <div className="gallery-modal__meta">
               <span>
-              <Clock3 className="size-3.5" aria-hidden="true" />
+                <Clock3 className="size-3.5" aria-hidden="true" />
                 {formatCreatedTime(item.createdAt, formatDateTime)}
               </span>
               <span>{item.outputFormat.toUpperCase()}</span>
               <span>{t("qualityLabel", { quality: item.quality })}</span>
             </div>
+            <button className="secondary-action gallery-versions-entry" type="button" onClick={onVersions}>
+              <GitFork className="size-4" aria-hidden="true" />
+              {t("galleryVersionTree")}
+            </button>
             <CollapsiblePrompt
               expanded={promptExpanded}
               label={t("galleryPromptLabel")}
@@ -1060,7 +1075,7 @@ function DeleteGalleryDialog({
           </p>
         </div>
         <div className="gallery-confirm__actions">
-          <button className="secondary-action h-10" disabled={deleting} type="button" onClick={onCancel}>
+          <button autoFocus className="secondary-action h-10" disabled={deleting} type="button" onClick={onCancel}>
             {t("commonCancel")}
           </button>
           <button className="danger-action h-10" disabled={deleting} type="button" onClick={onConfirm}>
@@ -1103,7 +1118,7 @@ function DeleteGallerySelectionDialog({
           <p id="gallery-bulk-delete-description">{t("galleryConfirmBulkDeleteBody", { count })}</p>
         </div>
         <div className="gallery-confirm__actions">
-          <button className="secondary-action h-10" disabled={deleting} type="button" onClick={onCancel}>
+          <button autoFocus className="secondary-action h-10" disabled={deleting} type="button" onClick={onCancel}>
             {t("commonCancel")}
           </button>
           <button className="danger-action h-10" disabled={deleting || count === 0} type="button" onClick={onConfirm}>
@@ -1126,9 +1141,9 @@ function styleTagLabel(presetId: string, t: Translate): string {
 }
 
 function sizeTagLabel(item: GalleryImageItem, t: Translate): string {
-  const preset = SIZE_PRESETS.find((sizePreset) => sizePreset.width === item.size.width && sizePreset.height === item.size.height);
+  const preset = SIZE_PRESETS.find((sizePreset) => sizePreset.width === item.asset.width && sizePreset.height === item.asset.height);
   const presetLabel = preset ? t("sizePresetLabel", { presetId: preset.id, fallback: preset.label }) : t("customSize");
-  return `${presetLabel} · ${item.size.width} x ${item.size.height}`;
+  return `${presetLabel} · ${actualSize(item)}`;
 }
 
 function promptExcerpt(promptValue: string): string {
@@ -1138,25 +1153,6 @@ function promptExcerpt(promptValue: string): string {
 
 function formatCreatedTime(value: string, formatDateTime: (value: string) => string): string {
   return formatDateTime(value);
-}
-
-function normalizeSearchText(value: string): string {
-  return value.replace(/\s+/gu, " ").trim().toLocaleLowerCase();
-}
-
-async function readGalleryError(response: Response, locale: Locale, t: Translate): Promise<string> {
-  try {
-    const body = (await response.json()) as { error?: { code?: string; message?: string } };
-    return localizedApiErrorMessage({
-      code: body.error?.code,
-      fallbackMessage: body.error?.message,
-      fallbackText: t("galleryRequestFailed", { status: response.status }),
-      locale,
-      status: response.status
-    });
-  } catch {
-    return t("galleryRequestFailed", { status: response.status });
-  }
 }
 
 function contentDispositionFileName(value: string | null): string | undefined {

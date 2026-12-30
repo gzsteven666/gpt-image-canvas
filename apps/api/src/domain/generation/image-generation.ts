@@ -15,6 +15,7 @@ import type {
 import { db } from "../../infrastructure/database.js";
 import {
   ProviderError,
+  unsupportedMaskError,
   type EditImageProviderInput,
   type ImageProvider,
   type ImageProviderInput,
@@ -31,7 +32,7 @@ import {
   type S3AssetLocation
 } from "../../infrastructure/storage/asset-storage.js";
 import { runtimePaths } from "../../infrastructure/runtime.js";
-import { assets, generationOutputs, generationRecords, generationReferenceAssets } from "../../infrastructure/schema.js";
+import { assets, generationMasks, generationOutputs, generationRecords, generationReferenceAssets } from "../../infrastructure/schema.js";
 import { getActiveCloudStorageConfig } from "../storage/storage-config.js";
 import { closeGenerationQueue, queueShutdown, recoverInterruptedGenerations, requestImage } from "./generation-queue.js";
 import { readGenerationRecord, toGeneratedAsset } from "./records.js";
@@ -89,6 +90,7 @@ export async function createRunningReferenceImageGeneration(input: EditImageProv
 
 export async function beginGeneration(input: GenerationInput, provider: ImageProvider, signal?: AbortSignal) {
   signal?.throwIfAborted();
+  if ("mask" in input && input.mask && !provider.supportsMask) throw unsupportedMaskError();
   if ("referenceImages" in input) input = await prepareReferences(input);
   queueShutdown.throwIfAborted();
   signal?.throwIfAborted();
@@ -485,6 +487,9 @@ function createGenerationRecord(input: GenerationInput, status: "pending" | "run
       createdAt,
       startedAt: status === "running" ? createdAt : null
     }).onConflictDoNothing({ target: generationRecords.id }).run();
+    if (inserted.changes && "mask" in input && input.mask) {
+      tx.insert(generationMasks).values({ generationId: id, png: input.mask }).run();
+    }
     if (inserted.changes && references.length) {
       tx.insert(generationReferenceAssets).values(
         references.map((assetId, position) => ({ generationId: id, assetId, position, createdAt }))

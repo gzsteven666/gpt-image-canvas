@@ -5,7 +5,7 @@ import type {
   ImageProviderInput,
   ProviderResult
 } from "./image-provider.js";
-import { ProviderError, getConfiguredImageModel } from "./image-provider.js";
+import { ProviderError, getConfiguredImageModel, unsupportedMaskError } from "./image-provider.js";
 import type { ReferenceImageInput } from "../../domain/contracts.js";
 
 const DEFAULT_CODEX_IMAGE_TIMEOUT_MS = 20 * 60 * 1000;
@@ -56,6 +56,7 @@ export function createCodexResponsesRequestBody(
   input: ResponsesImageInput,
   options: CodexResponsesRequestBodyOptions = {}
 ): Record<string, unknown> {
+  if ("mask" in input && input.mask) throw unsupportedMaskError();
   const imageModel = input.model ?? options.imageModel ?? getConfiguredImageModel();
   const tool: ResponsesImageTool = {
     type: "image_generation",
@@ -162,6 +163,7 @@ class CodexResponsesImageProvider implements ImageProvider {
   }
 
   async edit(input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult> {
+    if (input.mask) throw unsupportedMaskError();
     return this.requestImage(input, signal);
   }
 

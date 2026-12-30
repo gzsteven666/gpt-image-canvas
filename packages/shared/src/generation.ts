@@ -158,6 +158,7 @@ export interface GenerateImageRequest {
 }
 
 export interface EditImageRequest extends GenerateImageRequest {
+  mask?: ReferenceImageInput;
   referenceImages: ReferenceImageInput[];
   referenceImage?: ReferenceImageInput;
   referenceAssetIds?: string[];
@@ -190,6 +191,7 @@ export interface GenerationOutput {
 }
 
 export interface GenerationRecord {
+  hasMask?: boolean;
   providerSourceId?: string;
   providerLabel?: string;
   model?: string;
@@ -218,6 +220,8 @@ export interface GenerationResponse {
 }
 
 export interface GalleryImageItem {
+  referenceAssetIds?: string[];
+  ancestry?: { assetId: string; referenceAssetIds: string[] }[];
   providerSourceId?: string;
   providerLabel?: string;
   model?: string;
@@ -248,4 +252,18 @@ export interface GalleryBatchDeleteRequest {
 
 export interface GalleryAssetDeleteRequest {
   assetIds: string[];
+}
+
+export type GenerationFailureCategory =
+  | "quota" | "safety" | "rateLimit" | "auth" | "timeout" | "network" | "invalid" | "service" | "unknown";
+
+export interface GenerationStats {
+  models: (string | null)[];
+  providers: (ProviderSourceId | null)[];
+  total: number;
+  statuses: Record<GenerationStatus, number>;
+  images: number;
+  successRate: number | null;
+  averageDurationMs: number | null;
+  failures: Partial<Record<GenerationFailureCategory, number>>;
 }

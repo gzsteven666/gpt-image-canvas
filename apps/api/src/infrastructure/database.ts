@@ -211,6 +211,11 @@ CREATE TABLE IF NOT EXISTS generation_records (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS generation_masks (
+  generation_id TEXT PRIMARY KEY NOT NULL REFERENCES generation_records(id) ON DELETE CASCADE,
+  png BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS generation_outputs (
   id TEXT PRIMARY KEY NOT NULL,
   generation_id TEXT NOT NULL REFERENCES generation_records(id) ON DELETE CASCADE,
@@ -227,6 +232,11 @@ CREATE TABLE IF NOT EXISTS generation_reference_assets (
   position INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY (generation_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS reference_origins (
+  asset_id TEXT PRIMARY KEY NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  generation_id TEXT NOT NULL REFERENCES generation_records(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS generation_records_created_at_idx ON generation_records(created_at);

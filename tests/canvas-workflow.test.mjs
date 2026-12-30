@@ -107,6 +107,36 @@ test("history limit never drops pending or running work", () => {
   }
 });
 
+test("a hidden editor must not fit on a 1px viewport and can recover its broken fit on first display", () => {
+  const content = { x: 368, y: 194, w: 386, h: 300 };
+  const view = { x: 551, y: 334, w: 7500, h: 12700 };
+  assert.equal(needsCameraRecovery(content, { x: 0, y: 0, w: 1, h: 1 }), false);
+  assert.equal(needsCameraRecovery(content, { ...view, w: 20, h: 20 }, 0.05), false);
+  assert.equal(needsCameraRecovery(content, view, 0.05), true);
+  assert.equal(needsCameraRecovery(content, { ...view, x: -3000, y: -5800 }, 0.05), false);
+  assert.equal(needsCameraRecovery(content, view, 1), false);
+  const phone = { x: 251, y: 172, w: 375 / 2.89, h: 635 / 2.89 };
+  assert.equal(needsCameraRecovery(content, phone, 2.89), true);
+  assert.equal(needsCameraRecovery(content, { ...phone, x: 301 }, 2.89), false);
+  assert.equal(needsCameraRecovery(content, { ...phone, w: 1320 / 2.89 }, 2.89), false);
+});
+
+test("branches advance as a block along the reference row without moving text-only output", () => {
+  const center = { x: 200, y: 300 };
+  const cell = { width: 169, height: 300 };
+  const ref = { x: 368, y: 194, w: 169, h: 300 };
+  const occupied = [ref];
+  for (let i = 0; i < 12; i++) {
+    const grid = generationGrid(4, 2, cell, center, [ref], occupied);
+    assert.equal(grid[0].x, 585 + 2 * i * 217);
+    for (const p of grid) {
+      assert.ok(occupied.every(box => box.x + box.w <= p.x || box.y + box.h <= p.y || p.y + cell.height <= box.y));
+      occupied.push({ ...p, w: cell.width, h: cell.height });
+    }
+  }
+  assert.deepEqual(generationGrid(1, 1, cell, center, [], occupied), generationGrid(1, 1, cell, center));
+});
+
 test("camera recovery does not move visible content; invalid viewports are ignored", () => {
   const view = { x: 0, y: 0, w: 50, h: 50 };
   for (let x=-15;x<=55;x++) for (let y=-15;y<=55;y++) {

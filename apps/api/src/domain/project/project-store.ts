@@ -16,7 +16,7 @@ import { cleanupAssets } from "../assets/asset-cleanup.js";
 import { readGenerationHistory, toGeneratedAsset } from "../generation/records.js";
 import { db } from "../../infrastructure/database.js";
 import { runtimePaths } from "../../infrastructure/runtime.js";
-import { assets, generationOutputs, generationRecords, projects } from "../../infrastructure/schema.js";
+import { assets, generationOutputs, generationRecords, generationReferenceAssets, projects, referenceOrigins } from "../../infrastructure/schema.js";
 
 export const DEFAULT_PROJECT_ID = "default";
 const DEFAULT_PROJECT_NAME = "Default Project";
@@ -77,12 +77,6 @@ export class ProjectSnapshotOverwriteRejectedError extends Error {
   readonly code = "project_snapshot_overwrite_rejected";
 }
 
-interface SnapshotStats {
-  bytes: number;
-  shapeRecords: number;
-  assetRecords: number;
-  meaningful: boolean;
-}
 
 interface ProjectSnapshotBackupFile {
   filePath: string;
@@ -166,10 +160,45 @@ export function getGalleryImages(): GalleryResponse {
     .orderBy(desc(generationOutputs.createdAt))
     .all();
 
+  const references = db
+    .select({ generationId: generationReferenceAssets.generationId, assetId: generationReferenceAssets.assetId })
+    .from(generationReferenceAssets)
+    .orderBy(generationReferenceAssets.position)
+    .all();
+  const byGeneration = Map.groupBy(references, (reference) => reference.generationId);
+  function inputs(generation: { id: string; referenceAssetId: string | null }) {
+    return byGeneration.get(generation.id)?.map((reference) => reference.assetId)
+      ?? (generation.referenceAssetId ? [generation.referenceAssetId] : undefined);
+  }
+
+  const origins = db.select({
+    assetId: referenceOrigins.assetId,
+    id: generationRecords.id,
+    referenceAssetId: generationRecords.referenceAssetId
+  }).from(referenceOrigins)
+    .innerJoin(generationRecords, eq(referenceOrigins.generationId, generationRecords.id)).all();
+  const removed = new Map(origins.map(origin => [origin.assetId, inputs(origin)]));
+  const live = new Map(rows.map(({ asset, generation }) => [asset.id, inputs(generation)]));
+
+  function lineage(referenceAssetIds?: string[]) {
+    if (!referenceAssetIds) return {};
+    const ancestry: NonNullable<GalleryImageItem["ancestry"]> = [];
+    // The gallery filters deleted items locally. Include direct parents before deletion too.
+    const pending = new Set(referenceAssetIds);
+    for (const assetId of pending) {
+      const parents = live.has(assetId) ? live.get(assetId) : removed.get(assetId);
+      if (!parents) continue;
+      ancestry.push({ assetId, referenceAssetIds: parents });
+      for (const parent of parents) if (!live.has(parent)) pending.add(parent);
+    }
+    return { referenceAssetIds, ancestry: ancestry.length ? ancestry : undefined };
+  }
+
   return {
     items: rows.map(({ output, generation, asset }) => ({
       outputId: output.id,
       generationId: generation.id,
+      ...lineage(inputs(generation)),
       mode: generation.mode as ImageMode,
       prompt: generation.prompt,
       effectivePrompt: generation.effectivePrompt,
@@ -280,32 +309,15 @@ function formatErrorSummary(error: unknown): string {
 }
 
 function shouldRejectDestructiveSnapshotSave(currentSnapshotJson: string, nextSnapshotJson: string): boolean {
-  const current = snapshotStats(currentSnapshotJson);
-  const next = snapshotStats(nextSnapshotJson);
-
-  return (
-    current.meaningful &&
-    current.bytes >= LARGE_PROJECT_SNAPSHOT_BYTES &&
-    next.bytes <= EMPTY_PROJECT_OVERWRITE_BYTES &&
-    next.shapeRecords === 0 &&
-    next.assetRecords === 0
-  );
+  return Buffer.byteLength(nextSnapshotJson) <= EMPTY_PROJECT_OVERWRITE_BYTES &&
+    Buffer.byteLength(currentSnapshotJson) >= LARGE_PROJECT_SNAPSHOT_BYTES &&
+    !hasCanvasContent(nextSnapshotJson);
 }
 
-function snapshotStats(snapshotJson: string): SnapshotStats {
-  const bytes = Buffer.byteLength(snapshotJson, "utf8");
-  const snapshot = parseSnapshot(snapshotJson);
-  const store = snapshotStore(snapshot);
-  const keys = store ? Object.keys(store) : [];
-  const shapeRecords = keys.filter((key) => key.startsWith("shape:")).length;
-  const assetRecords = keys.filter((key) => key.startsWith("asset:")).length;
-
-  return {
-    bytes,
-    shapeRecords,
-    assetRecords,
-    meaningful: bytes >= LARGE_PROJECT_SNAPSHOT_BYTES || shapeRecords > 0 || assetRecords > 0
-  };
+function hasCanvasContent(snapshotJson: string): boolean {
+  if (Buffer.byteLength(snapshotJson) >= LARGE_PROJECT_SNAPSHOT_BYTES) return true;
+  const store = snapshotStore(parseSnapshot(snapshotJson));
+  return !!store && Object.keys(store).some((key) => key.startsWith("shape:") || key.startsWith("asset:"));
 }
 
 function snapshotStore(snapshot: unknown): Record<string, unknown> | undefined {
@@ -336,7 +348,7 @@ function tryWriteProjectSnapshotBackup(snapshotJson: string, updatedAt: string):
 }
 
 function writeProjectSnapshotBackup(snapshotJson: string, updatedAt: string): void {
-  if (shouldDelayProjectSnapshotBackup() || !snapshotStats(snapshotJson).meaningful) return;
+  if (shouldDelayProjectSnapshotBackup() || !hasCanvasContent(snapshotJson)) return;
   const hash = createHash("sha256").update(snapshotJson).digest("hex");
   if (backupExists(hash)) return;
 

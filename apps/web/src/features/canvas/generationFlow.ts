@@ -53,16 +53,27 @@ export function keepRecentTasks(records: GenerationRecord[]) {
 
 type CanvasBounds = { x: number; y: number; w: number; h: number };
 
-export function needsCameraRecovery(content: CanvasBounds | null | undefined, view: CanvasBounds): boolean {
-  return !!content && view.w > 0 && view.h > 0 &&
-    [content.x, content.y, content.w, content.h, view.x, view.y, view.w, view.h].every(Number.isFinite) &&
-    (content.x >= view.x + view.w || content.x + content.w <= view.x ||
-     content.y >= view.y + view.h || content.y + content.h <= view.y);
+export function needsCameraRecovery(content: CanvasBounds | null | undefined, view: CanvasBounds, zoom = 1): boolean {
+  if (!content || view.w * zoom <= 1 || view.h * zoom <= 1 ||
+      ![content.x, content.y, content.w, content.h, view.x, view.y, view.w, view.h, zoom].every(Number.isFinite)) return false;
+
+  // Older snapshots can be centered on tldraw's 1 x 1 hidden viewport at minimum zoom.
+  const hiddenFit = zoom <= 0.05 && content.w * zoom < 64 && content.h * zoom < 64 &&
+    Math.abs((content.x + content.w / 2 - view.x) * zoom - 0.5) < 1 &&
+    Math.abs((content.y + content.h / 2 - view.y) * zoom - 0.5) < 1;
+  const visibleWidth = Math.min(content.x + content.w, view.x + view.w) - Math.max(content.x, view.x);
+  const visibleHeight = Math.min(content.y + content.h, view.y + view.h) - Math.max(content.y, view.y);
+  // A previously wide layout can leave a narrow strip on a phone after reload.
+  const sliver = view.w * zoom >= 240 && view.h * zoom >= 160 && (
+    visibleWidth < Math.min(40 / zoom, 0.15 * Math.min(view.w, content.w)) ||
+    visibleHeight < Math.min(40 / zoom, 0.15 * Math.min(view.h, content.h))
+  );
+  return hiddenFit || sliver || visibleWidth <= 0 || visibleHeight <= 0;
 }
 
 export function generationGrid(
   total: number, targetCount: number, cell: ImageSize, center: { x: number; y: number },
-  references: CanvasBounds[] = []
+  references: CanvasBounds[] = [], occupied: CanvasBounds[] = []
 ) {
   const columns = targetCount > 1 ? targetCount : total >= 8 ? 4 : total === 1 ? 1 : 2;
   const rows = Math.ceil(total / columns);
@@ -70,12 +81,16 @@ export function generationGrid(
   const dx = cell.width + gap;
   const rowGap = targetCount > 1 ? 80 : gap;
   const dy = cell.height + rowGap;
-  const x = references.length
+  let x = references.length
     ? Math.max(...references.map((r) => r.x + r.w)) + gap
     : center.x - (columns * dx - gap) / 2;
   const y = (references.length
     ? (Math.min(...references.map((r) => r.y)) + Math.max(...references.map((r) => r.y + r.h))) / 2
     : center.y) - (rows * dy - rowGap) / 2;
+  if (references.length && occupied.length) {
+    const block = { width: columns * dx - gap, height: rows * dy - rowGap };
+    x = freeRetryPosition({ x, y }, block, occupied).x;
+  }
   return Array.from({ length: total }, (_, index) => ({
     x: x + (index % columns) * dx,
     y: y + Math.floor(index / columns) * dy

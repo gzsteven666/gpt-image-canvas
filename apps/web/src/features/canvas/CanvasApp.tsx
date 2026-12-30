@@ -5,6 +5,9 @@ import {
   BookmarkCheck,
   BookOpenCheck,
   BrainCircuit,
+  Brush,
+  Columns2,
+  GitFork,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -80,6 +83,11 @@ import {
 } from "../agent/AgentPlanNodeShape";
 import { AgentSkillDialog } from "../agent/AgentSkillDialog";
 import { ImageTargets, providerHost } from "./ImageTargets";
+import { CanvasTabs } from "./CanvasTabs";
+import {
+  canvasAnchor, canvasPreviewWidth, createWorkspaceShapes, focusCanvasShape, pageShapes, reconcileGalleryDeletions,
+  spaceOnPage, workspaceShapes, type CanvasAnchor
+} from "./canvasWorkspace";
 import { createImageReferenceIndex } from "./imageReferences";
 import { TaskCenter } from "./TaskCenter";
 import { isTaskActive as isActiveGenerationRecord } from "./taskModel";
@@ -198,11 +206,9 @@ const MOBILE_DRAWER_MEDIA_QUERY = "(max-width: 1023px)";
 const PROMPT_POOL_CANVAS_HANDOFF_QUERY_PARAM = "poolPromptHandoff";
 const PROMPT_POOL_CANVAS_HANDOFF_STORAGE_PREFIX = "gpt-image-canvas.prompt-pool-handoff.";
 const PROMPT_POOL_CANVAS_HANDOFF_TTL_MS = 5 * 60 * 1000;
-const ASSET_PREVIEW_WIDTHS = [256, 512, 1024] as const;
-type AssetPreviewWidth = (typeof ASSET_PREVIEW_WIDTHS)[number];
-const GENERATED_ASSET_INITIAL_PREVIEW_WIDTH: AssetPreviewWidth = 1024;
+
 const SUPPORTED_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
-const initialCanvasPreviewWidths = new Map<string, AssetPreviewWidth>();
+const MAX_CACHED_ASSET_METADATA = 2048;
 type CachedAssetMetadata = ImageSize & Pick<AssetMetadataResponse, "model" | "generationId">;
 const assetMetadataCache = new Map<string, CachedAssetMetadata>();
 const assetMetadataRequests = new Map<string, Promise<CachedAssetMetadata | undefined>>();
@@ -478,6 +484,9 @@ function loadGalleryPageModule(): Promise<GalleryPageModule> {
 }
 
 const LazyGalleryPage = lazy(loadGalleryPageModule);
+const InpaintEditor = lazy(() => import("./InpaintEditor").then(({ InpaintEditor }) => ({ default: InpaintEditor })));
+const ImageCompareDialog = lazy(() => import("../gallery/ImageCompareDialog").then(({ ImageCompareDialog }) => ({ default: ImageCompareDialog })));
+const VersionTreeDialog = lazy(() => import("../gallery/VersionTreeDialog").then(({ VersionTreeDialog }) => ({ default: VersionTreeDialog })));
 
 function preloadGalleryPage(): void {
   void loadGalleryPageModule();
@@ -696,6 +705,23 @@ interface ReferenceSelectionItem {
   canvasY: number;
   canvasWidth: number;
   canvasHeight: number;
+}
+
+// A rejected submission has no server-side mask. Keep it only on the local task, out of JSON.
+const pendingMask = Symbol("pendingMask");
+type CanvasRecord = GenerationRecord & { [pendingMask]?: { dataUrl: string; reference: ReferenceSelectionItem } };
+
+type ImageTool =
+  | { kind: "versions"; assetId: string }
+  | { kind: "compare"; before: ReferenceSelectionItem; after: ReferenceSelectionItem }
+  | { kind: "inpaint"; reference: ReferenceSelectionItem };
+
+function originalUrl(reference: ReferenceSelectionItem) {
+  return reference.localAssetId ? assetInlineUrl(reference.localAssetId) : reference.sourceUrl;
+}
+
+function compareSource(reference: ReferenceSelectionItem) {
+  return { src: originalUrl(reference), label: reference.name };
 }
 
 type ReferenceSelection =
@@ -1106,7 +1132,7 @@ function referenceAssetIdsForSelection(selection: Extract<ReferenceSelection, { 
 
 function createTemporaryGenerationRecord(
   id: string, input: GenerationSubmitInput, mode: GenerationMode, providerLabel?: string, referenceAssetIds?: string[]
-): GenerationRecord {
+): CanvasRecord {
   return {
     ...input,
     id,
@@ -1228,14 +1254,15 @@ function createGenerationPlaceholdersFromPlacements(
   editor: Editor,
   placements: GenerationPlaceholderPlacement[],
   requestId: string,
-  options: { selectPlaceholders?: boolean; comparison?: string } = {}
+  options: { selectPlaceholders?: boolean; comparison?: string; pageId?: CanvasAnchor["pageId"] } = {}
 ): ActiveGenerationPlaceholders {
   const placeholderIds = placements.map((placement) => placement.id);
 
-  editor.createShapes<GenerationPlaceholderShape>(
+  createWorkspaceShapes<GenerationPlaceholderShape>(editor,
     placements.map((placement, index) => ({
       id: placement.id,
       type: GENERATION_PLACEHOLDER_TYPE,
+      parentId: options.pageId ?? editor.getCurrentPageId(),
       meta: options.comparison ? { comparison: options.comparison } : {},
       x: placement.x,
       y: placement.y,
@@ -1251,7 +1278,7 @@ function createGenerationPlaceholdersFromPlacements(
       }
     }))
   );
-  editor.bringToFront(placeholderIds);
+  if (!options.pageId || options.pageId === editor.getCurrentPageId()) editor.bringToFront(placeholderIds);
   if (options.selectPlaceholders ?? true) {
     editor.select(...placeholderIds);
   }
@@ -1288,7 +1315,7 @@ function agentPlanOutputLayout(plan: GenerationPlan): AgentOutputPlacementLayout
 }
 
 function agentOutputPlacementForSize(
-  editor: Editor,
+  anchor: CanvasAnchor,
   targetSize: ImageSize,
   index: number,
   layout?: AgentOutputPlacementLayout
@@ -1299,11 +1326,10 @@ function agentOutputPlacementForSize(
   const cellWidth = layout?.cellWidth ?? size.width;
   const cellHeight = layout?.cellHeight ?? size.height;
   const rows = layout?.rows ?? Math.max(1, Math.ceil((index + 1) / columns));
-  const viewport = editor.getViewportPageBounds();
   const gridWidth = columns * cellWidth + (columns - 1) * gap;
   const gridHeight = rows * cellHeight + (rows - 1) * gap;
-  const baseX = viewport.center.x - gridWidth / 2;
-  const baseY = viewport.center.y - gridHeight / 2;
+  const baseX = anchor.center.x - gridWidth / 2;
+  const baseY = anchor.center.y - gridHeight / 2;
   const column = index % columns;
   const row = Math.floor(index / columns);
 
@@ -1316,22 +1342,6 @@ function agentOutputPlacementForSize(
     targetWidth: targetSize.width,
     targetHeight: targetSize.height
   };
-}
-
-function agentOutputPlacement(
-  editor: Editor,
-  _planId: string | undefined,
-  asset: GeneratedAsset,
-  index: number
-): GenerationPlaceholderPlacement {
-  return agentOutputPlacementForSize(
-    editor,
-    {
-      width: asset.width,
-      height: asset.height
-    },
-    index
-  );
 }
 
 function isGenerationPlaceholderShape(shape: unknown): shape is GenerationPlaceholderShape {
@@ -1354,7 +1364,7 @@ function livePlacement(editor: Editor, placement: GenerationPlaceholderPlacement
 }
 
 function createImageAsset(asset: GeneratedAsset): TLAsset {
-  initialCanvasPreviewWidths.set(asset.id, GENERATED_ASSET_INITIAL_PREVIEW_WIDTH);
+
   rememberAssetMetadata(asset.id, {
     width: asset.width,
     height: asset.height
@@ -1419,6 +1429,7 @@ function replaceGenerationPlaceholders(editor: Editor, placeholderSet: ActiveGen
       const resolvedPlacement = livePlacement(editor, placement);
       assets.push(createImageAsset(output.asset));
       const image = createImageShape(output.asset, resolvedPlacement, record.prompt);
+      image.parentId = placeholderShape.parentId;
       image.meta = { generationId: record.id };
       if (placeholderShape.meta.comparison) {
         const seconds = (Date.parse(record.completedAt ?? "") - Date.parse(record.startedAt ?? record.createdAt)) / 1000;
@@ -1456,63 +1467,18 @@ function replaceGenerationPlaceholders(editor: Editor, placeholderSet: ActiveGen
       editor.createAssets(assets);
     }
     if (imageShapes.length > 0) {
-      editor.createShapes(imageShapes);
+      createWorkspaceShapes<TLImageShape>(editor, imageShapes);
     }
     if (failedUpdates.length > 0) {
       editor.updateShapes<GenerationPlaceholderShape>(failedUpdates);
     }
   });
 
-  if (imageShapes.length > 0) {
-    editor.select(...imageShapes.map((shape) => shape.id));
-  }
+  const inserted = imageShapes.filter(({ id }) => editor.getShape(id));
+  const visible = inserted.filter(({ id }) => editor.getAncestorPageId(id) === editor.getCurrentPageId());
+  if (visible.length) editor.select(...visible.map((shape) => shape.id));
 
-  return imageShapes.length;
-}
-
-function generatedAssetsForRecord(record: GenerationRecord): GeneratedAsset[] {
-  return record.outputs.flatMap((output) => (output.status === "succeeded" && output.asset ? [output.asset] : []));
-}
-
-async function preloadGenerationRecordPreviews(record: GenerationRecord, signal: AbortSignal): Promise<void> {
-  await Promise.allSettled(generatedAssetsForRecord(record).map((asset) =>
-    preloadImageUrl(assetPreviewUrl(asset.id, GENERATED_ASSET_INITIAL_PREVIEW_WIDTH), signal)
-  ));
-}
-
-function preloadImageUrl(url: string, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(new DOMException("Image preload was aborted.", "AbortError"));
-  }
-
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    image.decoding = "async";
-
-    function cleanup(): void {
-      image.onload = null;
-      image.onerror = null;
-      signal.removeEventListener("abort", abort);
-    }
-    function complete(): void {
-      cleanup();
-      resolve();
-    }
-    function fail(): void {
-      cleanup();
-      reject(new Error(`Image preload failed for ${url}`));
-    }
-    function abort(): void {
-      cleanup();
-      image.src = "";
-      reject(new DOMException("Image preload was aborted.", "AbortError"));
-    }
-
-    image.onload = complete;
-    image.onerror = fail;
-    signal.addEventListener("abort", abort, { once: true });
-    image.src = url;
-  });
+  return inserted.length;
 }
 
 function waitForGenerationPollInterval(signal: AbortSignal): Promise<void> {
@@ -1587,9 +1553,9 @@ function firstLiveGenerationPlaceholder(editor: Editor, placeholderSet: ActiveGe
   return placeholderSet.placements.find((placement) => isGenerationPlaceholderShape(editor.getShape(placement.id)))?.id;
 }
 
-function indexPlaceholders(editor: Editor, status?: "loading" | "failed") {
+function indexPlaceholders(editor: Editor, status?: "loading" | "failed", pageId?: CanvasAnchor["pageId"]) {
   const groups = new Map<string, ActiveGenerationPlaceholders>();
-  for (const shape of editor.getCurrentPageShapes()) {
+  for (const shape of pageId ? pageShapes(editor, pageId) : workspaceShapes(editor)) {
     if (!isGenerationPlaceholderShape(shape) || (status && shape.props.status !== status)) continue;
     const { requestId, w, h, targetWidth, targetHeight } = shape.props;
     const group = groups.get(requestId) ?? { requestId, placements: [] as GenerationPlaceholderPlacement[] };
@@ -1887,17 +1853,8 @@ function resolveCanvasAssetUrl(asset: TLAsset, context: TLAssetContext): string 
     return sourceUrl;
   }
 
-  const previewWidth = Math.max(
-    previewWidthForAssetContext(asset, context),
-    initialCanvasPreviewWidths.get(localAssetId) ?? ASSET_PREVIEW_WIDTHS[0]
-  );
-  return assetPreviewUrl(localAssetId, previewWidth);
-}
-
-function previewWidthForAssetContext(asset: Extract<TLAsset, { type: "image" }>, context: TLAssetContext): AssetPreviewWidth {
   const dpr = Number.isFinite(context.dpr) && context.dpr > 0 ? context.dpr : window.devicePixelRatio || 1;
-  const requestedWidth = Math.max(1, Math.ceil(asset.props.w * context.screenScale * dpr));
-  return ASSET_PREVIEW_WIDTHS.find((widthValue) => widthValue >= requestedWidth) ?? ASSET_PREVIEW_WIDTHS[ASSET_PREVIEW_WIDTHS.length - 1];
+  return assetPreviewUrl(localAssetId, canvasPreviewWidth(asset.props.w, context.screenScale, dpr));
 }
 
 interface CanvasResolutionBadgeTarget {
@@ -1909,6 +1866,7 @@ interface CanvasResolutionBadgeTarget {
 }
 
 interface CanvasImageOpenTarget {
+  pair: boolean;
   url: string;
   localAssetId?: string;
   generationId?: string;
@@ -1982,12 +1940,15 @@ function CanvasSnapIndicator({ className, ...props }: TLSnapIndicatorProps) {
   return <DefaultSnapIndicator {...props} className={snapIndicatorClassName} />;
 }
 
-function CanvasImageOpenOverlay({ onReuse }: { onReuse: (id: string) => void }) {
+function CanvasImageOpenOverlay({ onReuse, onTool }: {
+  onReuse: (id: string) => void;
+  onTool: (kind: ImageTool["kind"]) => void;
+}) {
   const editor = useEditor();
   const { t } = useI18n();
   const target = useValue("selected canvas image open target", () => getSelectedImageOpenTarget(editor), [editor]);
   const [lookup, setLookup] = useState<{ id: string; generation?: string }>();
-  const id = target?.localAssetId;
+  const id = target?.pair ? undefined : target?.localAssetId;
   useEffect(() => {
     if (!id || target?.generationId) return;
     let cancelled = false;
@@ -2004,16 +1965,35 @@ function CanvasImageOpenOverlay({ onReuse }: { onReuse: (id: string) => void }) 
       style={{ transform: `translate3d(${Math.round(target.screenX)}px, ${Math.round(target.screenY)}px, 0)` }}
       onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); }}
       onClick={(event) => event.stopPropagation()}>
-      <button type="button" className="canvas-image-open-button" data-testid="canvas-image-open-button"
-        aria-label={t("canvasOpenOriginalImage")} title={t("canvasOpenOriginalImage")}
-        onClick={() => window.open(target.url, "_blank", "noopener,noreferrer")}>
-        <ExternalLink className="size-4" aria-hidden="true" />
-      </button>
-      {generation && (
-        <button type="button" className="canvas-image-open-button" data-testid="canvas-reuse"
-          aria-label={t("taskReuse")} title={t("taskReuse")} onClick={() => onReuse(generation)}>
-          <ClipboardPaste className="size-4" aria-hidden="true" />
+      {target.pair ? (
+        <button type="button" className="canvas-image-open-button" data-testid="canvas-image-compare"
+          aria-label={t("imageCompareTitle")} title={t("imageCompareTitle")} onClick={() => onTool("compare")}>
+          <Columns2 size={17} />
         </button>
+      ) : (
+        <>
+          <button type="button" className="canvas-image-open-button" data-testid="canvas-image-open-button"
+            aria-label={t("canvasOpenOriginalImage")} title={t("canvasOpenOriginalImage")}
+            onClick={() => window.open(target.url, "_blank", "noopener,noreferrer")}>
+            <ExternalLink className="size-4" aria-hidden="true" />
+          </button>
+          {generation && (
+            <button type="button" className="canvas-image-open-button" data-testid="canvas-reuse"
+              aria-label={t("taskReuse")} title={t("taskReuse")} onClick={() => onReuse(generation)}>
+              <ClipboardPaste className="size-4" aria-hidden="true" />
+            </button>
+          )}
+          <button type="button" className="canvas-image-open-button" data-testid="canvas-image-inpaint"
+            aria-label={t("inpaintEditorTitle")} title={t("inpaintEditorTitle")} onClick={() => onTool("inpaint")}>
+            <Brush size={17} />
+          </button>
+          {id && (
+            <button type="button" className="canvas-image-open-button" data-testid="canvas-version-tree"
+              aria-label={t("galleryVersionTree")} title={t("galleryVersionTree")} onClick={() => onTool("versions")}>
+              <GitFork size={17} />
+            </button>
+          )}
+        </>
       )}
     </div>
   );
@@ -2095,13 +2075,13 @@ function getCanvasResolutionBadgeTarget(editor: Editor, pointerClientPoint: Clie
 
 function getSelectedImageOpenTarget(editor: Editor): CanvasImageOpenTarget | undefined {
   const selectedShapes = editor.getSelectedShapes();
-  if (selectedShapes.length !== 1 || selectedShapes[0]?.type !== "image") {
+  if (!selectedShapes.length || selectedShapes.length > 2 || selectedShapes.some((shape) => shape.type !== "image")) {
     return undefined;
   }
 
   const imageShape = selectedShapes[0] as TLImageShape;
-  const bounds = editor.getShapePageBounds(imageShape);
-  if (!bounds) {
+  const bounds = editor.getSelectionPageBounds();
+  if (!bounds || !bounds.collides(editor.getViewportPageBounds())) {
     return undefined;
   }
 
@@ -2119,13 +2099,16 @@ function getSelectedImageOpenTarget(editor: Editor): CanvasImageOpenTarget | und
 
   const topRight = editor.pageToScreen({ x: bounds.x + bounds.w, y: bounds.y });
   const containerRect = editor.getContainer().getBoundingClientRect();
+  const screenX = Math.max(4, Math.min(containerRect.width - 48, topRight.x - containerRect.left + 8));
 
   return {
+    pair: selectedShapes.length === 2,
     url,
     localAssetId,
     generationId: typeof imageShape.meta.generationId === "string" ? imageShape.meta.generationId : undefined,
-    screenX: Math.max(4, Math.min(containerRect.width - 40, topRight.x - containerRect.left + 8)),
-    screenY: Math.max(4, Math.min(containerRect.height - 78, topRight.y - containerRect.top - 8))
+    screenX,
+    screenY: Math.max(screenX < 230 ? 52 : 4,
+      Math.min(containerRect.height - (selectedShapes.length === 2 ? 48 : 202), topRight.y - containerRect.top - 8))
   };
 }
 
@@ -2189,6 +2172,10 @@ function isUsableImageSize(size: { width?: unknown; height?: unknown; w?: unknow
 function rememberAssetMetadata(assetId: string, size: CachedAssetMetadata): void {
   if (isUsableImageSize(size)) {
     assetMetadataCache.set(assetId, { ...assetMetadataCache.get(assetId), ...size });
+    if (assetMetadataCache.size > MAX_CACHED_ASSET_METADATA) {
+      const oldest = assetMetadataCache.keys().next().value;
+      if (oldest) assetMetadataCache.delete(oldest);
+    }
   }
 }
 
@@ -2241,7 +2228,7 @@ function findCanvasImageShape(editor: Editor, record: GenerationRecord): TLShape
     return undefined;
   }
 
-  for (const shape of editor.getCurrentPageShapes()) {
+  for (const shape of workspaceShapes(editor)) {
     if (shape.type !== "image") {
       continue;
     }
@@ -2264,7 +2251,7 @@ function findCanvasImageShapeByAssetId(editor: Editor, assetId: string, shapeId?
     return shapeId;
   }
 
-  for (const shape of editor.getCurrentPageShapes()) {
+  for (const shape of workspaceShapes(editor)) {
     if (shape.type !== "image") {
       continue;
     }
@@ -2318,7 +2305,7 @@ async function readReferenceImage(selection: ReferenceSelectionItem, signal: Abo
   let response: Response;
 
   try {
-    response = await fetch(selection.sourceUrl, { signal });
+    response = await fetch(originalUrl(selection), { signal });
   } catch {
     throw new Error(t("readReferenceFailed"));
   }
@@ -3951,7 +3938,7 @@ export function App() {
   const [generationError, setGenerationError] = useState("");
   const [generationMessage, setGenerationMessage] = useState("");
   const [generationWarning, setGenerationWarning] = useState("");
-  const [generationHistory, setGenerationHistory] = useState<GenerationRecord[]>([]);
+  const [generationHistory, setGenerationHistory] = useState<CanvasRecord[]>([]);
   const [promptFavoriteGroups, setPromptFavoriteGroups] = useState<PromptFavoriteGroup[]>([]);
   const [promptFavoriteItems, setPromptFavoriteItems] = useState<PromptFavoriteItem[]>([]);
   const [isFavoritePanelOpen, setIsFavoritePanelOpen] = useState(false);
@@ -3980,9 +3967,19 @@ export function App() {
   const [storageMessage, setStorageMessage] = useState("");
   const [isStorageSaving, setIsStorageSaving] = useState(false);
   const [isStorageTesting, setIsStorageTesting] = useState(false);
+  const [referencePage, setReferencePage] = useState<CanvasAnchor["pageId"]>();
   const [selectedReferences, setReferenceSelection] = useState<ReferenceSelection>(() => missingReferenceSelection(t));
   const [restoredReferences, setRestoredReferences] = useState<ReferenceSelection>();
   const referenceSelection = restoredReferences ?? selectedReferences;
+  const [imageTool, setImageTool] = useState<ImageTool>();
+  const [mask, setMask] = useState<{ source: string; dataUrl: string }>();
+  const singleReference = generationMode === "reference" && referenceSelection.status === "ready" &&
+    referenceSelection.references.length === 1 ? referenceSelection.references[0] : undefined;
+  const editSource = singleReference && originalUrl(singleReference);
+  const appliedMask = editSource && mask?.source === editSource ? mask.dataUrl : undefined;
+  useEffect(() => {
+    setMask((current) => current?.source === editSource ? current : undefined);
+  }, [editSource]);
   const reuseVersion = useRef(0);
   const restoredSelection = useRef<string | undefined>(undefined);
   const [agentCount, setAgentCount] = useState(1);
@@ -4019,6 +4016,8 @@ export function App() {
   const canvasShellRef = useRef<HTMLElement | null>(null);
   const panelCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const editorRef = useRef<Editor | null>(null);
+  const [canvasEditor, setCanvasEditor] = useState<Editor | null>(null);
+  const agentCanvas = useRef<CanvasAnchor>();
   const generationModeRef = useRef<GenerationMode>("text");
   const activeGenerationsRef = useRef<Map<string, ActiveGenerationTask>>(new Map());
   const agentRequestRef = useRef(0);
@@ -4122,6 +4121,8 @@ export function App() {
   const canGenerate = !validationMessage && !providerSwitchPending && !!selectedTargets.jobs;
   const reuseFromCanvas = useRef(reuseById);
   reuseFromCanvas.current = reuseById;
+  const toolFromCanvas = useRef(openSelectionTool);
+  toolFromCanvas.current = openSelectionTool;
   const tldrawComponents = useMemo(
     () =>
       ({
@@ -4129,10 +4130,11 @@ export function App() {
           <>
             <CanvasThemeSync onChange={setIsCanvasDarkMode} />
             <CanvasResolutionBadgeOverlay />
-            <CanvasImageOpenOverlay onReuse={(id) => void reuseFromCanvas.current(id)} />
+            <CanvasImageOpenOverlay onReuse={(id) => void reuseFromCanvas.current(id)} onTool={(kind) => toolFromCanvas.current(kind)} />
           </>
         ),
         SnapIndicator: CanvasSnapIndicator,
+        PageMenu: null,
         StylePanel: null
       }) satisfies TLComponents,
     []
@@ -4245,6 +4247,7 @@ export function App() {
 
   const saveProjectSnapshot = useCallback((editor: Editor): Promise<void> => {
     window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = undefined;
     if (!projectVersion.current) return Promise.resolve();
     pendingSave.current = editor;
     if (saveQueue.current) return saveQueue.current;
@@ -4271,7 +4274,7 @@ export function App() {
           }
           if (!response.ok) throw new Error();
           projectVersion.current = response.headers.get("X-Project-Version") || projectVersion.current;
-          const unused = removed.filter((id) => galleryReferences.current?.has(id) === false);
+          const unused = removed.filter((id) => pendingGalleryDeletions.current.has(id) && galleryReferences.current?.has(id) === false);
           if (unused.length) await deleteGalleryRecordsForCanvasAssetIds(unused);
           removed.forEach((id) => pendingGalleryDeletions.current.delete(id));
         }
@@ -4903,20 +4906,33 @@ export function App() {
     );
   }, [generationMode, t]);
 
+  useEffect(() => {
+    if (!canvasEditor || route !== "canvas" || !referencePage) return;
+    const container = canvasEditor.getContainer();
+    const observer = new ResizeObserver(() => {
+      if (canvasEditor !== editorRef.current || canvasEditor.getCurrentPageId() !== referencePage ||
+          container.clientWidth < 2 || container.clientHeight < 2) return;
+      canvasEditor.updateViewportScreenBounds(container);
+      if (needsCameraRecovery(canvasEditor.getCurrentPageBounds(), canvasEditor.getViewportPageBounds(), canvasEditor.getZoomLevel())) {
+        canvasEditor.zoomToFit({ animation: { duration: 0 } });
+        void saveProjectSnapshot(canvasEditor);
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [canvasEditor, referencePage, route, saveProjectSnapshot]);
+
   const handleEditorMount = useCallback((editor: Editor) => {
     editorRef.current = editor;
+    setCanvasEditor(editor);
     if (!editor.user.getIsSnapMode()) {
       editor.user.updateUserPreferences({ isSnapMode: true });
     }
 
     let referenceSelectionFrame: number | undefined;
-    const cameraRecoveryFrame = window.requestAnimationFrame(() => {
-      if (needsCameraRecovery(editor.getCurrentPageBounds(), editor.getViewportPageBounds())) {
-        editor.zoomToFit({ animation: { duration: 0 } });
-        void saveProjectSnapshot(editor);
-      }
-    });
+
     const commitReferenceSelection = (): void => {
+      setReferencePage(editor.getCurrentPageId());
       const nextAgentSelection = resolveAgentReferenceSelection(editor, t);
       setAgentReferenceSelection((currentSelection) =>
         areAgentReferenceSelectionsEqual(currentSelection, nextAgentSelection) ? currentSelection : nextAgentSelection
@@ -4956,40 +4972,59 @@ export function App() {
       return getLocalAssetId(asset, getImageSourceUrl(shape, asset));
     });
     galleryReferences.current = references;
-    const removeListener = editor.store.listen(
-      () => {
-        if (!projectVersion.current) return;
-        window.clearTimeout(saveTimerRef.current);
-        setSaveStatus((status) => (status === "pending" ? status : "pending"));
-        setSaveError((error) => (error ? "" : error));
-        saveTimerRef.current = window.setTimeout(() => {
-          void saveProjectSnapshot(editor);
-        }, AUTOSAVE_DEBOUNCE_MS);
-      },
-      {
-        source: "user",
-        scope: "document"
-      }
-    );
-    const removeReferenceStoreListener = editor.store.listen(({ changes }) => {
+    function scheduleSave(delay: number) {
+      if (!projectVersion.current) return;
+      window.clearTimeout(saveTimerRef.current);
+      setSaveStatus("pending");
+      setSaveError("");
+      saveTimerRef.current = window.setTimeout(() => void saveProjectSnapshot(editor), delay);
+    }
+
+    const removeDocumentListener = editor.store.listen(({ changes }) => {
+      const removed = Object.values(changes.removed);
+      const lost = references.apply(changes);
+      // Deleting a whole canvas must not turn into a bulk Gallery deletion.
+      reconcileGalleryDeletions(pendingGalleryDeletions.current, references, lost, removed.some((record) => record.typeName === "page"));
       updateReferenceSelection();
-      for (const id of references.apply(changes)) pendingGalleryDeletions.current.add(id);
-    });
+      const urgent = [...Object.values(changes.added), ...removed].some((record) =>
+        record.typeName === "page" || isGenerationPlaceholderShape(record));
+      scheduleSave(urgent ? 0 : AUTOSAVE_DEBOUNCE_MS);
+    }, { scope: "document", source: "user" });
+
+    const removeSessionListener = editor.store.listen(({ changes }) => {
+      for (const [prev, next] of Object.values(changes.updated)) {
+        if (prev.typeName === "instance" && next.typeName === "instance" && prev.currentPageId !== next.currentPageId) {
+          restoredSelection.current = undefined;
+          reuseVersion.current++;
+          setRestoredReferences(undefined);
+          setMask(undefined);
+          commitReferenceSelection();
+          scheduleSave(120);
+        }
+        if (prev.typeName === "instance_page_state" && next.typeName === "instance_page_state" &&
+          prev.selectedShapeIds !== next.selectedShapeIds) updateReferenceSelection();
+      }
+    }, { scope: "session" });
+
+    function flushPendingSave() {
+      if (saveTimerRef.current !== undefined && document.visibilityState === "hidden") void saveProjectSnapshot(editor);
+    }
+    document.addEventListener("visibilitychange", flushPendingSave);
     deleteAgentPlanNodes(editor);
     commitReferenceSelection();
     recoverActiveGenerationPolling(editor);
 
     return () => {
       window.clearTimeout(saveTimerRef.current);
-      window.cancelAnimationFrame(cameraRecoveryFrame);
       if (referenceSelectionFrame !== undefined) {
         window.cancelAnimationFrame(referenceSelectionFrame);
       }
       if (editorRef.current === editor) {
         editorRef.current = null;
       }
-      removeReferenceStoreListener();
-      removeListener();
+      document.removeEventListener("visibilitychange", flushPendingSave);
+      removeSessionListener();
+      removeDocumentListener();
     };
   }, [saveProjectSnapshot, t]);
 
@@ -5059,7 +5094,7 @@ export function App() {
       const existingIndex = history.findIndex((item) => item.id === record.id);
       if (existingIndex >= 0 && !options.promote) {
         const previous = history[existingIndex];
-        if (isActiveGenerationRecord(record) && previous.status === record.status && previous.retryAt === record.retryAt &&
+        if (!previous[pendingMask] && isActiveGenerationRecord(record) && previous.status === record.status && previous.retryAt === record.retryAt &&
             previous.startedAt === record.startedAt && previous.model === record.model && previous.providerLabel === record.providerLabel &&
             previous.outputs.length === record.outputs.length) {
           return history;
@@ -5082,7 +5117,6 @@ export function App() {
   function finishPolledGeneration(record: GenerationRecord, placeholderSet: ActiveGenerationPlaceholders, notify: boolean): void {
     const editor = editorRef.current;
     const insertedCount = editor ? replaceGenerationPlaceholders(editor, placeholderSet, record, t) : 0;
-    if (editor && placeholderSet.placements.length) void saveProjectSnapshot(editor);
     const failedCount = record.outputs.filter((output) => output.status === "failed").length;
     const cloudFailedCount = cloudFailureCount(record);
 
@@ -5125,7 +5159,6 @@ export function App() {
     if (editor) {
       if (cancelled) deleteLoadingGenerationPlaceholders(editor, placeholderSet);
       else markGenerationPlaceholdersFailed(editor, placeholderSet, message);
-      void saveProjectSnapshot(editor);
     }
     setGenerationHistory((history) => keepRecentTasks(history.map((record) => record.id === requestId
       ? { ...record, status: cancelled ? "cancelled" : "failed", error: message, completedAt: new Date().toISOString() } : record)));
@@ -5152,8 +5185,7 @@ export function App() {
       upsertGenerationHistoryRecord(record);
       return;
     }
-    await preloadGenerationRecordPreviews(record, signal);
-    if (signal.aborted) return;
+
     upsertGenerationHistoryRecord(record);
     closeTask(task);
     finishPolledGeneration(record, task.placeholderSet, notify);
@@ -5201,7 +5233,7 @@ export function App() {
 
   async function postGeneration(
     task: ActiveGenerationTask, input: GenerationSubmitInput, mode: GenerationMode,
-    references: Promise<{ referenceImages?: ReferenceImageInput[]; referenceAssetIds?: string[] }>
+    references: Promise<{ referenceImages?: ReferenceImageInput[]; referenceAssetIds?: string[]; mask?: ReferenceImageInput }>
   ) {
     const { requestId, controller: { signal } } = task;
     let record: GenerationRecord;
@@ -5245,7 +5277,7 @@ export function App() {
 
   async function executeGeneration(
     inputs: GenerationSubmitInput[], mode: GenerationMode,
-    options: { references?: ReferenceSelectionItem[]; assetIds?: string[]; retry?: GenerationRecord } = {}
+    options: { references?: ReferenceSelectionItem[]; assetIds?: string[]; retry?: GenerationRecord; maskData?: string; anchor?: CanvasAnchor } = {}
   ) {
     const editor = editorRef.current;
     const first = inputs[0];
@@ -5258,7 +5290,15 @@ export function App() {
       setGenerationWarning(warning);
       return;
     }
-    const { references = [], assetIds, retry } = options;
+    const { references = [], assetIds, retry, maskData, anchor = canvasAnchor(editor) } = options;
+    if (!editor.getPage(anchor.pageId)) {
+      setGenerationError(t("generationCanvasNotReady"));
+      return;
+    }
+    if (maskData && (mode !== "reference" || references.length !== 1 || inputs.some((input) => input.providerSourceId === "codex"))) {
+      setGenerationError(t("maskNeedsImages"));
+      return;
+    }
     if (mode === "reference" && !assetIds?.length && !references.length) {
       setGenerationWarning(t("compareMissingReference"));
       return;
@@ -5267,28 +5307,35 @@ export function App() {
     setGenerationError("");
     setGenerationMessage("");
     setGenerationWarning("");
-    requestGenerationNotificationPermission();
     const total = inputs.reduce((sum, input) => sum + input.count, 0);
     const comparison = !retry && inputs.length > 1;
     const cell = displaySize(first.size);
-    const grid = generationGrid(total, comparison ? inputs.length : 1, cell, editor.getViewportPageBounds().center,
-      references.filter((r) => r.canvasWidth > 0).map((r) => ({
-        x: r.canvasX, y: r.canvasY, w: r.canvasWidth, h: r.canvasHeight
-      })));
+    const referenceBounds = references.filter((r) => r.canvasWidth > 0).map((r) => ({
+      x: r.canvasX, y: r.canvasY, w: r.canvasWidth, h: r.canvasHeight
+    }));
     const previous = new Map<number, GenerationPlaceholderPlacement>();
     if (retry) {
-      for (const placement of indexPlaceholders(editor, "failed").get(retry.id)?.placements ?? []) {
+      for (const placement of indexPlaceholders(editor, "failed", anchor.pageId).get(retry.id)?.placements ?? []) {
         const shape = editor.getShape(placement.id);
         if (isGenerationPlaceholderShape(shape)) previous.set(shape.props.outputIndex, placement);
       }
     }
     const failed = retry ? retrySlots(retry) : [];
+    const replacements = failed.filter((index) => previous.has(index)).length;
+    if (total - replacements > spaceOnPage(editor, anchor.pageId)) {
+      setGenerationError(t("canvasPageFull"));
+      return;
+    }
+    requestGenerationNotificationPermission();
     const missingSlot = failed.some((index) => !previous.has(index));
-    const occupied = missingSlot ? editor.getCurrentPageShapes().flatMap((shape) => {
+    const avoidOverlap = !retry && referenceBounds.length > 0;
+    const occupied = missingSlot || avoidOverlap ? pageShapes(editor, anchor.pageId).flatMap((shape) => {
       if (shape.type !== "image" && !isGenerationPlaceholderShape(shape)) return [];
       const bounds = editor.getShapePageBounds(shape);
       return bounds ? [{ x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h }] : [];
     }) : [];
+    const grid = generationGrid(total, comparison ? inputs.length : 1, cell, anchor.center,
+      referenceBounds, avoidOverlap ? occupied : []);
     const tasks: ActiveGenerationTask[] = [];
     let offset = 0;
     editor.run(() => {
@@ -5309,32 +5356,80 @@ export function App() {
             ...prior, id: createTldrawShapeId() };
         });
         const placeholders = createGenerationPlaceholdersFromPlacements(editor, placements, id, {
-          selectPlaceholders: false, comparison: label
+          selectPlaceholders: false, comparison: label, pageId: anchor.pageId
         });
         tasks.push(registerTask(placeholders, true));
-        upsertGenerationHistoryRecord(createTemporaryGenerationRecord(id, input, mode, provider, assetIds), { promote: true });
+        const queued = createTemporaryGenerationRecord(id, input, mode, provider, assetIds);
+        if (maskData) {
+          queued.hasMask = true;
+          queued[pendingMask] = { reference: references[0], dataUrl: maskData };
+        }
+        upsertGenerationHistoryRecord(queued, { promote: true });
       });
-      if (mode === "text") editor.select(...tasks.flatMap(({ placeholderSet }) => placeholderSet.placements.map((p) => p.id)));
+      if (mode === "text" && anchor.pageId === editor.getCurrentPageId()) {
+        editor.select(...tasks.flatMap(({ placeholderSet }) => placeholderSet.placements.map((p) => p.id)));
+      }
     });
-    void saveProjectSnapshot(editor);
-    const reference = assetIds?.length ? Promise.resolve({ referenceAssetIds: assetIds }) :
+    const source = assetIds?.length ? Promise.resolve({ referenceAssetIds: assetIds }) :
       Promise.all(references.map((item) => readReferenceImage(item, new AbortController().signal, t)))
         .then((images) => images.length ? { referenceImages: images } : {});
+    const reference = maskData ? source.then((refs) => ({ ...refs, mask: { dataUrl: maskData } })) : source;
     await Promise.all(tasks.map((task, index) => postGeneration(task, inputs[index], mode, reference)));
   }
 
   async function submitGeneration() {
     if (!canGenerate || !selectedTargets.jobs) return;
+    if (generationMode === "reference" && referencePage !== editorRef.current?.getCurrentPageId()) return;
     const selection = generationMode === "reference" && referenceSelection.status === "ready" ? referenceSelection : undefined;
     const inputs = selectedTargets.jobs.map((target) => ({
       ...target, prompt: trimmedPrompt, presetId: stylePreset, sizePresetId, size: { width, height }, quality, outputFormat, count
     }));
     await executeGeneration(inputs, generationMode, {
-      references: selection?.references, assetIds: selection && referenceAssetIdsForSelection(selection)
+      references: selection?.references, assetIds: selection && referenceAssetIdsForSelection(selection), maskData: appliedMask
     });
   }
 
+  function openSelectionTool(kind: ImageTool["kind"]) {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const selection = resolveReferenceSelection(editor, t);
+    if (selection.status !== "ready") {
+      setGenerationError(selection.hint);
+      setPanelTab("manual");
+      setIsAiPanelOpen(true);
+      return;
+    }
+    const [reference, after] = selection.references;
+    if (kind === "inpaint" && !after) setImageTool({ kind, reference });
+    if (kind === "compare" && after) setImageTool({ kind, before: reference, after });
+    if (kind === "versions" && reference.localAssetId) setImageTool({ kind, assetId: reference.localAssetId });
+  }
+
+  function applyMask(reference: ReferenceSelectionItem, dataUrl: string) {
+    reuseVersion.current++;
+    restoredSelection.current = editorRef.current?.getSelectedShapeIds().join(",") ?? "";
+    setRestoredReferences({ status: "ready", references: [reference], hint: t("generationSelectedReferenceOne") });
+    setGenerationMode("reference");
+    setMask({ source: originalUrl(reference), dataUrl });
+    setGenerationError("");
+    setGenerationWarning("");
+    setGenerationMessage("");
+    setPanelTab("manual");
+    setIsAiPanelOpen(true);
+    setImageTool(undefined);
+  }
+
+  async function readSavedMask(record: CanvasRecord) {
+    if (record[pendingMask]) return record[pendingMask].dataUrl;
+    const response = await fetch(`/api/generations/${encodeURIComponent(record.id)}/mask`);
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("image/png")) {
+      throw new Error(t("inpaintEditorMaskError"));
+    }
+    return blobToDataUrl(await response.blob(), t);
+  }
+
   function cancelReferenceSelection(): void {
+    setMask(undefined);
     restoredSelection.current = undefined;
     reuseVersion.current++;
     setRestoredReferences(undefined);
@@ -5370,30 +5465,12 @@ export function App() {
         return;
       }
 
-      const bounds = editor.getShapePageBounds(placeholderId);
-      editor.select(placeholderId);
-      if (bounds) {
-        editor.zoomToBounds(bounds, {
-          animation: { duration: 220 },
-          inset: 96
-        });
-      } else {
-        editor.zoomToSelection({ animation: { duration: 220 } });
-      }
+      focusCanvasShape(editor, placeholderId);
       setGenerationMessage(t("generationLocatePending"));
       return;
     }
 
-    const bounds = editor.getShapePageBounds(shapeId);
-    editor.select(shapeId);
-    if (bounds) {
-      editor.zoomToBounds(bounds, {
-        animation: { duration: 220 },
-        inset: 96
-      });
-    } else {
-      editor.zoomToSelection({ animation: { duration: 220 } });
-    }
+    focusCanvasShape(editor, shapeId);
     setGenerationMessage(t("generationLocateSucceeded"));
   }
 
@@ -5423,46 +5500,60 @@ export function App() {
     });
   }
 
-  function reuseRecord(record: GenerationRecord) {
+  function reuseRecord(record: CanvasRecord | GalleryImageItem | string) {
     const version = ++reuseVersion.current;
-    const ids = referenceAssetIdsForRecord(record);
-    const edit = record.mode === "edit";
-    const refs = storedReferences(ids);
+    const upload = typeof record === "string";
+    const fromOutput = upload || "asset" in record;
+    const ids = upload ? [record] : fromOutput ? [record.asset.id] : referenceAssetIdsForRecord(record);
+    const edit = fromOutput || record.mode === "edit";
+    const local = !fromOutput && record[pendingMask];
+    const refs = local && !ids.length ? [local.reference] : storedReferences(ids);
     const missing = { status: "unreadable", hint: t("compareMissingReference") } as const;
+    const withMask = !fromOutput && record.hasMask;
+    setMask(undefined);
     restoredSelection.current = edit ? editorRef.current?.getSelectedShapeIds().join(",") ?? "" : undefined;
-    if (edit && refs.some((ref) => !ref.width)) {
+    if (edit && (withMask || refs.some((ref) => !ref.width))) {
       setRestoredReferences({ status: "none", hint: t("checkingReference") });
-      void Promise.all(refs.map(async (ref) => {
+      const sources = Promise.all(refs.map(async (ref) => {
         if (ref.width) return ref;
         const size = await fetchAssetMetadata(ref.localAssetId!);
         return size ? { ...ref, width: size.width, height: size.height } : ref;
-      })).then((references) => {
+      }));
+      void Promise.all([sources, withMask ? readSavedMask(record) : undefined]).then(([references, dataUrl]) => {
         if (version !== reuseVersion.current) return;
-        setRestoredReferences(references.every((ref) => ref.width)
-          ? { status: "ready", references, hint: t("compareReference") } : missing);
+        if (!references.length || references.some((ref) => !ref.width) || (dataUrl && references.length !== 1)) {
+          setRestoredReferences(missing);
+          return;
+        }
+        if (dataUrl) setMask({ source: originalUrl(references[0]), dataUrl });
+        setRestoredReferences({ status: "ready", references, hint: t("compareReference") });
+      }).catch(() => {
+        if (version === reuseVersion.current) setRestoredReferences({ ...missing, hint: t("inpaintEditorMaskError") });
       });
     } else {
       setRestoredReferences(!edit ? undefined : refs.length
         ? { status: "ready", references: refs, hint: t("compareReference") } : missing);
     }
-    setPrompt(record.prompt);
-    setStylePreset(coerceStylePresetId(record.presetId));
-    setWidth(record.size.width);
-    setHeight(record.size.height);
-    syncSizeSelection(record.size.width, record.size.height);
-    setQuality(record.quality);
-    setManualTarget({
-      providerSourceId: isProviderSourceId(record.providerSourceId) ? record.providerSourceId : undefined,
-      model: record.model
-    });
+    if (!upload) {
+      setPrompt(record.prompt);
+      setStylePreset(coerceStylePresetId(record.presetId));
+      setWidth(record.size.width);
+      setHeight(record.size.height);
+      syncSizeSelection(record.size.width, record.size.height);
+      setQuality(record.quality);
+      setManualTarget({
+        providerSourceId: isProviderSourceId(record.providerSourceId) ? record.providerSourceId : undefined,
+        model: record.model
+      });
+      setOutputFormat(record.outputFormat);
+    }
     setExtraTargets([]);
-    setOutputFormat(record.outputFormat);
-    setCount(coerceGenerationCount(record.count));
+    setCount(fromOutput ? 1 : coerceGenerationCount(record.count));
     setGenerationMode(edit ? "reference" : "text");
     setPanelTab("manual");
     setGenerationError("");
     setGenerationWarning("");
-    setGenerationMessage(t("compareReuse"));
+    setGenerationMessage(t(fromOutput ? "canvasBranchReady" : "compareReuse"));
     navigateToRoute("canvas");
     setIsAiPanelOpen(true);
     document.querySelector<HTMLElement>('[data-tab="manual"].ai-panel-body')?.scrollTo(0, 0);
@@ -5483,23 +5574,34 @@ export function App() {
     }
   }
 
-  async function rerunHistoryRecord(record: GenerationRecord, sourceId?: ProviderSourceId, failedOnly = false) {
+  async function rerunHistoryRecord(record: CanvasRecord, sourceId?: ProviderSourceId, failedOnly = false) {
     const providerSourceId = retryProvider(sources, record.providerSourceId, sourceId)?.id;
     if (!providerSourceId) {
       throw new Error(t("compareUnavailable"));
     }
     const assetIds = referenceAssetIdsForRecord(record);
-    if (record.mode === "edit" && !assetIds.length) throw new Error(t("compareMissingReference"));
+    const local = record[pendingMask];
+    if (record.mode === "edit" && !assetIds.length && !local) throw new Error(t("compareMissingReference"));
     const retry = failedOnly || record.status === "failed" ? record : undefined;
     const count = retry ? retrySlots(record).length : record.count;
     if (!count || !GENERATION_COUNTS.includes(count as GenerationCount)) return;
+    const editor = editorRef.current;
+    if (!editor) throw new Error(t("generationCanvasNotReady"));
+    if (retry) {
+      const failed = indexPlaceholders(editor).get(retry.id)?.placements[0];
+      const page = failed && editor.getAncestorPageId(failed.id);
+      if (page && page !== editor.getCurrentPageId()) editor.setCurrentPage(page);
+    }
+    const anchor = canvasAnchor(editor);
+    const references = local && !assetIds.length ? [local.reference] : storedReferences(assetIds);
+    const maskData = record.hasMask ? await readSavedMask(record) : undefined;
     await executeGeneration([{
       prompt: record.prompt, presetId: coerceStylePresetId(record.presetId),
       sizePresetId: sizePresetIdForSize(record.size.width, record.size.height),
       size: record.size, quality: record.quality, outputFormat: record.outputFormat,
       model: record.model, providerSourceId, count: count as GenerationCount
     }], record.mode === "edit" ? "reference" : "text", {
-      retry, assetIds, references: storedReferences(assetIds)
+      retry, assetIds, references, maskData, anchor
     });
   }
 
@@ -6102,9 +6204,12 @@ export function App() {
 
     const targetSize = job.size ?? plan.defaults.size;
     const layout = agentPlanOutputLayout(plan);
-    const placements = Array.from({ length: job.count }, (_, index) => agentOutputPlacementForSize(editor, targetSize, placementIndex + index, layout));
+    const anchor = agentCanvas.current ?? canvasAnchor(editor);
+    if (!editor.getPage(anchor.pageId)) return;
+    if (spaceOnPage(editor, anchor.pageId) < job.count) return;
+    const placements = Array.from({ length: job.count }, (_, index) => agentOutputPlacementForSize(anchor, targetSize, placementIndex + index, layout));
     const placeholderSet = createGenerationPlaceholdersFromPlacements(editor, placements, `agent-${agentPlaceholderRequestRef.current}`, {
-      selectPlaceholders: false
+      selectPlaceholders: false, pageId: anchor.pageId
     });
     const agentPlaceholderSet: AgentJobPlaceholderSet = {
       planId: plan.id,
@@ -6152,11 +6257,13 @@ export function App() {
     altText: string
   ): TLShapeId | undefined {
     const placement = agentPlaceholderSet.placeholderSet.placements[index];
-    if (!placement || !isGenerationPlaceholderShape(editor.getShape(placement.id))) {
+    const placeholder = placement && editor.getShape(placement.id);
+    if (!placement || !isGenerationPlaceholderShape(placeholder)) {
       return undefined;
     }
 
     const imageShape = createImageShape(asset, livePlacement(editor, placement), altText);
+    imageShape.parentId = placeholder.parentId;
     const assetRecordId = createTldrawAssetId(asset.id);
 
     editor.run(() => {
@@ -6164,11 +6271,11 @@ export function App() {
       if (!editor.getAsset(assetRecordId)) {
         editor.createAssets([createImageAsset(asset)]);
       }
-      editor.createShapes([imageShape]);
-      editor.bringToFront([imageShape.id]);
+      createWorkspaceShapes<TLImageShape>(editor, [imageShape]);
+      if (editor.getAncestorPageId(imageShape.id) === editor.getCurrentPageId()) editor.bringToFront([imageShape.id]);
     });
 
-    return imageShape.id;
+    return editor.getShape(imageShape.id)?.id;
   }
 
   function replaceAgentPlaceholderWithAsset(event: Extract<AgentServerEvent, { type: "asset_preview" }>): TLShapeId | undefined {
@@ -6294,26 +6401,29 @@ export function App() {
       return placeholderShapeId;
     }
 
+    const anchor = agentCanvas.current ?? canvasAnchor(editor);
+    if (!editor.getPage(anchor.pageId) || spaceOnPage(editor, anchor.pageId) < 1) return;
     const placementKey = event.planId || event.runId || "agent";
     const placementIndex = agentOutputPlacementCountsRef.current.get(placementKey) ?? 0;
     agentOutputPlacementCountsRef.current.set(placementKey, placementIndex + 1);
 
     const imageShape = createImageShape(
       event.asset,
-      agentOutputPlacement(editor, event.planId, event.asset, placementIndex),
+      agentOutputPlacementForSize(anchor, event.asset, placementIndex),
       `${event.jobId}: ${event.asset.fileName}`
     );
+    imageShape.parentId = anchor.pageId;
     const assetRecordId = createTldrawAssetId(event.asset.id);
 
     editor.run(() => {
       if (!editor.getAsset(assetRecordId)) {
         editor.createAssets([createImageAsset(event.asset)]);
       }
-      editor.createShapes([imageShape]);
-      editor.bringToFront([imageShape.id]);
+      createWorkspaceShapes<TLImageShape>(editor, [imageShape]);
+      if (anchor.pageId === editor.getCurrentPageId()) editor.bringToFront([imageShape.id]);
     });
 
-    return imageShape.id;
+    return editor.getShape(imageShape.id)?.id;
   }
 
   function addAgentAssetPreview(event: Extract<AgentServerEvent, { type: "asset_preview" }>): void {
@@ -6799,7 +6909,7 @@ export function App() {
   }
 
   async function submitAgentMessage(): Promise<void> {
-    if (!trimmedAgentInput || isAgentRunning || !canvasProviders) {
+    if (!trimmedAgentInput || isAgentRunning || !canvasProviders || referencePage !== editorRef.current?.getCurrentPageId()) {
       return;
     }
 
@@ -6824,6 +6934,7 @@ export function App() {
     agentRequestRef.current += 1;
     ensureCurrentAgentConversationId();
     activeAgentRunIdRef.current = runId;
+    agentCanvas.current = editorRef.current ? canvasAnchor(editorRef.current) : undefined;
     setAgentInput("");
     setIsAgentSettingsOpen(false);
     addAgentMessage({
@@ -6933,6 +7044,7 @@ export function App() {
     const runId = `agent-plan-run-${crypto.randomUUID()}`;
     ensureCurrentAgentConversationId();
     activeAgentRunIdRef.current = runId;
+    agentCanvas.current = editorRef.current ? canvasAnchor(editorRef.current) : undefined;
     setAgentRunStatus("connecting");
 
     try {
@@ -6981,16 +7093,7 @@ export function App() {
       return;
     }
 
-    const bounds = editor.getShapePageBounds(shapeId);
-    editor.select(shapeId);
-    if (bounds) {
-      editor.zoomToBounds(bounds, {
-        animation: { duration: 220 },
-        inset: 96
-      });
-    } else {
-      editor.zoomToSelection({ animation: { duration: 220 } });
-    }
+    focusCanvasShape(editor, shapeId);
   }
 
   const taskProps = {
@@ -7006,6 +7109,21 @@ export function App() {
 
   return (
     <div className="app-root" data-canvas-theme={route !== "home" && route !== "pool" && isCanvasDarkMode ? "dark" : "light"}>
+      {imageTool && (
+        <Suspense fallback={null}>
+          {imageTool.kind === "versions" ? (
+            <VersionTreeDialog assetId={imageTool.assetId} onClose={() => setImageTool(undefined)}
+              onReuse={reuseGalleryImage} onContinue={reuseRecord} />
+          ) : imageTool.kind === "compare" ? (
+            <ImageCompareDialog before={compareSource(imageTool.before)} after={compareSource(imageTool.after)}
+              onClose={() => setImageTool(undefined)} />
+          ) : (
+            <InpaintEditor sourceUrl={originalUrl(imageTool.reference)}
+              initialMask={mask?.source === originalUrl(imageTool.reference) ? mask.dataUrl : undefined}
+              onApply={(dataUrl) => applyMask(imageTool.reference, dataUrl)} onClose={() => setImageTool(undefined)} />
+          )}
+        </Suspense>
+      )}
       <TopNavigation
         route={route}
         onNavigate={navigateToRoute}
@@ -7026,32 +7144,35 @@ export function App() {
       ) : null}
       <main className="app-shell app-view relative flex min-h-0 overflow-hidden bg-neutral-950 text-neutral-900" data-active-route={route} hidden={route !== "canvas"}>
       <section
-        className="relative min-w-0 flex-1 bg-neutral-100 outline-none"
+        className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-neutral-100 outline-none"
         aria-label={t("appCanvasAria")}
         data-testid="canvas-shell"
         ref={canvasShellRef}
         tabIndex={-1}
       >
-        {isProjectLoaded ? (
-          <Tldraw
-            licenseKey={TLDRAW_LICENSE_KEY}
-            assets={canvasAssetStore}
-            components={tldrawComponents}
-            options={tldrawOptions}
-            snapshot={projectSnapshot}
-            shapeUtils={shapeUtils}
-            user={tldrawUser}
-            onMount={handleEditorMount}
-          />
-        ) : (
-          <div className="canvas-loading-state">
-            <BrandMark className="brand-mark--large" />
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-neutral-800">{t("canvasLoadingTitle")}</p>
-              <p className="mt-1 text-xs text-neutral-500">{t("appTagline")}</p>
+        {canvasEditor && <CanvasTabs editor={canvasEditor} agentPage={isAgentRunning ? agentCanvas.current?.pageId : undefined} />}
+        <div className="relative min-h-0 flex-1">
+          {isProjectLoaded ? (
+            <Tldraw
+              licenseKey={TLDRAW_LICENSE_KEY}
+              assets={canvasAssetStore}
+              components={tldrawComponents}
+              options={tldrawOptions}
+              snapshot={projectSnapshot}
+              shapeUtils={shapeUtils}
+              user={tldrawUser}
+              onMount={handleEditorMount}
+            />
+          ) : (
+            <div className="canvas-loading-state">
+              <BrandMark className="brand-mark--large" />
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-neutral-800">{t("canvasLoadingTitle")}</p>
+                <p className="mt-1 text-xs text-neutral-500">{t("appTagline")}</p>
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </section>
 
       {isMobileDrawer && isAiPanelOpen ? (
@@ -7323,6 +7444,20 @@ export function App() {
                           </p>
                         </div>
                       ))}
+                      {singleReference && (
+                        <div className="mask-actions" data-active={!!appliedMask}>
+                          <button type="button" className="secondary-action" data-testid="reference-inpaint"
+                            onClick={() => setImageTool({ kind: "inpaint", reference: singleReference })}>
+                            <Brush size={16} />{t(appliedMask ? "canvasEditMask" : "inpaintEditorTitle")}
+                          </button>
+                          {appliedMask && (
+                            <button type="button" className="history-icon-action" data-testid="reference-mask-clear"
+                              onClick={() => setMask(undefined)} aria-label={t("inpaintEditorClear")} title={t("inpaintEditorClear")}>
+                              <Trash2 size={16} />
+                            </button>
+                          )}
+                        </div>
+                      )}
                       <button
                         className="secondary-action h-8 shrink-0 px-2 text-xs"
                         type="button"
@@ -8556,7 +8691,7 @@ export function App() {
             </main>
           }
         >
-          <LazyGalleryPage onDeleted={(id) => removeGalleryOutputs(new Set([id]))} onReuse={reuseGalleryImage} />
+          <LazyGalleryPage onDeleted={(id) => removeGalleryOutputs(new Set([id]))} onReuse={reuseGalleryImage} onContinue={reuseRecord} />
         </Suspense>
       ) : null}
     </div>

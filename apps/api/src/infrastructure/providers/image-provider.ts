@@ -24,6 +24,7 @@ export interface ImageProviderInput {
 }
 
 export interface EditImageProviderInput extends ImageProviderInput {
+  mask?: Buffer;
   referenceImages: ReferenceImageInput[];
   referenceImage?: ReferenceImageInput;
   referenceAssetIds?: string[];
@@ -41,6 +42,7 @@ export interface ProviderResult {
 }
 
 export interface ImageProvider {
+  readonly supportsMask?: boolean;
   providerSourceId?: string;
   providerLabel?: string;
   retryTransientErrors?: boolean;
@@ -48,7 +50,7 @@ export interface ImageProvider {
   edit(input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult>;
 }
 
-export type ProviderErrorCode = "missing_api_key" | "missing_provider" | "unsupported_provider_behavior" | "upstream_failure";
+export type ProviderErrorCode = "missing_api_key" | "missing_provider" | "unsupported_provider_behavior" | "unsupported_mask" | "upstream_failure";
 
 export class ProviderError extends Error {
   readonly retryAt?: number;
@@ -70,6 +72,10 @@ export class ProviderError extends Error {
       this.retryAt = date.getTime();
     }
   }
+}
+
+export function unsupportedMaskError(): ProviderError {
+  return new ProviderError("unsupported_mask", "当前渠道不支持蒙版重绘，请切换到支持蒙版的 Images 编辑接口。", 400);
 }
 
 export interface OpenAIImageProviderConfig {
@@ -150,6 +156,10 @@ class OpenAIImageProvider implements ImageProvider {
   readonly retryTransientErrors = false;
   private readonly client: OpenAI;
   private readonly isAzureEndpoint: boolean;
+
+  get supportsMask(): boolean {
+    return this.config.endpointMode !== "chat-completions";
+  }
 
   constructor(private readonly config: OpenAIImageProviderConfig) {
     this.isAzureEndpoint = isAzureOpenAIEndpoint(config.baseURL);
@@ -235,7 +245,8 @@ class OpenAIImageProvider implements ImageProvider {
 
   async edit(input: EditImageProviderInput, signal?: AbortSignal): Promise<ProviderResult> {
     try {
-      if (this.config.endpointMode === "chat-completions") {
+      if (!this.supportsMask) {
+        if (input.mask) throw unsupportedMaskError();
         return await this.chatCompletion(input, input.referenceImages, signal);
       }
 
@@ -243,7 +254,8 @@ class OpenAIImageProvider implements ImageProvider {
       const response = await this.client.images.edit(
         imageEditRequestBody({
           model: input.model ?? this.config.model,
-          image: references,
+          image: input.mask ? references[0] : references,
+          mask: input.mask ? await toFile(input.mask, "mask.png", { type: "image/png" }) : undefined,
           prompt: input.prompt,
           size: input.sizeApiValue,
           quality: providerImageQuality(input.quality, this.isAzureEndpoint),
@@ -255,7 +267,7 @@ class OpenAIImageProvider implements ImageProvider {
 
       return await normalizeProviderResponse(response, input.sizeApiValue, input.model ?? this.config.model, signal);
     } catch (error) {
-      throw toProviderError(error);
+      throw toProviderError(error, Boolean(input.mask));
     }
   }
 
@@ -335,7 +347,7 @@ function providerResponseErrorMessage(responseText: string): string | undefined 
   }
 }
 
-function toProviderError(error: unknown): Error {
+function toProviderError(error: unknown, maskedEdit = false): Error {
   if (isAbortError(error)) {
     return error;
   }
@@ -349,10 +361,12 @@ function toProviderError(error: unknown): Error {
   }
 
   if (error instanceof APIError) {
-    return new ProviderError("upstream_failure", error.message || "OpenAI 图像服务请求失败。", providerHttpStatus(error.status), error.headers);
+    const status = providerHttpStatus(error.status);
+    const message = maskedEdit ? `蒙版重绘请求失败（HTTP ${status}）。` : error.message || "OpenAI 图像服务请求失败。";
+    return new ProviderError("upstream_failure", message, status, error.headers);
   }
 
-  if (error instanceof Error && error.message) {
+  if (!maskedEdit && error instanceof Error && error.message) {
     return new ProviderError("upstream_failure", error.message, 502);
   }
 
